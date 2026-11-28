@@ -17,6 +17,7 @@ from vectorstore.core import (
     client_from_env,
     get_store,
 )
+from vectorstore.embedding import DEFAULT_MODEL, MODELS, ModelUnavailableError
 
 
 def _json_arg(value: str, what: str):
@@ -76,11 +77,31 @@ def cmd_list(args):
 
 
 def cmd_delete(args):
+    if args.filter:
+        count = get_store().delete_where(_json_arg(args.filter, "filter"), index=args.index)
+        print(f"Deleted {count} document(s)")
+        return
     if get_store().delete_document(args.doc_id, index=args.index):
         print(f"Deleted {args.doc_id}")
     else:
         print("Not found.", file=sys.stderr)
         sys.exit(1)
+
+
+def cmd_update_metadata(args):
+    metadata = get_store().update_metadata(
+        args.doc_id, _json_arg(args.metadata, "metadata"), index=args.index, merge=args.merge
+    )
+    if metadata is None:
+        print("Not found.", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(metadata, sort_keys=True))
+
+
+def cmd_models(_args):
+    for m in MODELS.values():
+        default = " (default)" if m.name == DEFAULT_MODEL else ""
+        print(f"{m.name}{default} - {m.languages}, up to {m.max_seq_length} tokens a chunk")
 
 
 def cmd_status(args):
@@ -91,7 +112,7 @@ def cmd_status(args):
     if stats["search"] == "approximate":
         print(f"Search: approximate (graph {'ready' if stats['graph_ready'] else 'building; searching exactly meanwhile'})")
     print(f"Segments: {stats['segments']} ({stats['bytes']:,} bytes)")
-    print(f"Embedding model: {store.embedding_model_name()}")
+    print(f"Embedding model: {store.embedding_model_name(args.index)}")
 
 
 def cmd_indexes_list(_args):
@@ -105,7 +126,7 @@ def cmd_indexes_create(args):
         search = {"mode": "approximate", "m": args.m, "ef_construction": args.ef_construction, "ef_search": args.ef_search}
     elif any(v is not None for v in (args.m, args.ef_construction, args.ef_search)):
         raise ValueError("--m, --ef-construction and --ef-search need --approximate")
-    get_store().create_index(args.name, search=search)
+    get_store().create_index(args.name, search=search, model=args.model)
     print(f"Created index {args.name}")
 
 
@@ -170,9 +191,19 @@ def main():
     ls.add_argument("--limit", type=int, default=20)
     ls.set_defaults(func=cmd_list)
 
-    d = subp.add_parser("delete", parents=[index_opt], help="Delete a document by id")
-    d.add_argument("--doc-id", required=True)
+    d = subp.add_parser("delete", parents=[index_opt], help="Delete a document by id, or all matching a filter")
+    which = d.add_mutually_exclusive_group(required=True)
+    which.add_argument("--doc-id")
+    which.add_argument("--filter", help="delete every document whose metadata matches this filter (JSON)")
     d.set_defaults(func=cmd_delete)
+
+    um = subp.add_parser("update-metadata", parents=[index_opt], help="Change a document's metadata, keeping its text")
+    um.add_argument("--doc-id", required=True)
+    um.add_argument("--metadata", required=True, help="JSON object: the new metadata")
+    um.add_argument("--merge", action="store_true", help="merge into the current metadata; a null value removes a key")
+    um.set_defaults(func=cmd_update_metadata)
+
+    subp.add_parser("models", help="List the embedding models an index can use").set_defaults(func=cmd_models)
 
     st = subp.add_parser("status", parents=[index_opt], help="Show status and stats")
     st.set_defaults(func=cmd_status)
@@ -182,6 +213,7 @@ def main():
     ixs.add_parser("list", help="List indexes").set_defaults(func=cmd_indexes_list)
     c = ixs.add_parser("create", help="Create an index")
     c.add_argument("name")
+    c.add_argument("--model", help=f"embedding model (see 'models'; default {DEFAULT_MODEL})")
     c.add_argument("--approximate", action="store_true", help="Search with an HNSW graph: much faster on large indexes, not always exact")
     c.add_argument("--m", type=int, help="HNSW links per vector (4-128, default 32)")
     c.add_argument("--ef-construction", type=int, help="HNSW build-time candidate list (8-1024, default 64)")
@@ -209,7 +241,13 @@ def main():
     try:
         args.func(args)
     except (
-        ValueError, IndexNotFoundError, IndexAlreadyExistsError, IndexWriteConflictError, IndexCorruptError, BackupError
+        ValueError,
+        IndexNotFoundError,
+        IndexAlreadyExistsError,
+        IndexWriteConflictError,
+        IndexCorruptError,
+        BackupError,
+        ModelUnavailableError,
     ) as e:
         msg = {
             IndexNotFoundError: f"index {e.args[0]!r} not found",

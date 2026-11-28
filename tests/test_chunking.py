@@ -184,7 +184,7 @@ def test_chunked_search_is_exact_max_over_chunks(seed):
     docs = {f"d{i}": words(rng.randint(1, 14), rng.choice("abc")) for i in range(rng.randint(1, 25))}
     tags = {d: rng.choice(["x", "y"]) for d in docs}
     store.add_documents([(d, t, {"tag": tags[d]}) for d, t in docs.items()])
-    embed = store._embedder
+    embed = store._embedder()
     query = words(rng.randint(1, 4), rng.choice("abc"))
     qv = embed.encode([query])[0]
     use_filter = rng.random() < 0.5

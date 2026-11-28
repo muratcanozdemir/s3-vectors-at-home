@@ -77,7 +77,10 @@ UNSUPPORTED = [
 ]
 
 
-def _route(method_name: str):
+def _route(method_name: str, from_request=None):
+    """A handler calling the service method with the JSON body, plus what
+    `from_request(request)` adds (path and query parameters)."""
+
     async def handler(request: Request):
         raw = await request.body()
         try:
@@ -86,6 +89,8 @@ def _route(method_name: str):
             return _error("ValidationException", "request body is not valid JSON", 400)
         if not isinstance(body, dict):
             return _error("ValidationException", "request body must be a JSON object", 400)
+        if from_request is not None:
+            body = {**body, **from_request(request)}
         try:
             result = await run_in_threadpool(getattr(get_service(), method_name), body)
         except S3VectorsError as e:
@@ -111,10 +116,24 @@ def _unsupported(op: str):
 
 for _op in UNSUPPORTED:
     router.add_api_route(f"/{_op}", _unsupported(_op), methods=["POST"], include_in_schema=False)
-for _method in ("GET", "POST", "DELETE"):
-    router.add_api_route(
-        "/tags/{resource_arn:path}", _unsupported("Tagging"), methods=[_method], include_in_schema=False
-    )
+# Tagging addresses the resource by its ARN in the path (the SDK
+# percent-encodes it; ":path" keeps its slashes); UntagResource lists the
+# keys in the query string, as ?tagKeys=a&tagKeys=b.
+def _arn(request: Request) -> dict:
+    return {"resourceArn": request.path_params["resource_arn"]}
+
+
+def _arn_and_keys(request: Request) -> dict:
+    return {**_arn(request), "tagKeys": request.query_params.getlist("tagKeys")}
+
+
+for _method, _name, _extract in (
+    ("POST", "tag_resource", _arn),
+    ("DELETE", "untag_resource", _arn_and_keys),
+    ("GET", "list_tags_for_resource", _arn),
+):
+    router.add_api_route("/tags/{resource_arn:path}", _route(_name, _extract), methods=[_method],
+                         name=_name, include_in_schema=True)
 
 
 def enabled() -> bool:

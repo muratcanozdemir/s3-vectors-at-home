@@ -168,3 +168,58 @@ def test_approximate_indexes_over_http():
     assert client.post("/indexes", json={"name": f"{name}-x", "ef_search": 80}).status_code == 400
     assert client.post("/indexes", json={"name": f"{name}-x", "search": "approximate", "m": 1}).status_code == 400
     assert client.get(f"/indexes/{name}-x/status").status_code == 404
+
+
+def test_metadata_updates_delete_by_filter_and_batch_search_over_http():
+    import uuid
+
+    name = f"api-{uuid.uuid4().hex[:8]}"
+    assert client.post("/indexes", json={"name": name}).status_code == 201
+    try:
+        base = f"/indexes/{name}"
+        client.post(f"{base}/upload/bulk", json={"docs": [
+            {"doc_id": "cat", "text": "a cat sat on the mat", "metadata": {"kind": "pet", "year": 2020}},
+            {"doc_id": "dog", "text": "a dog chased the ball", "metadata": {"kind": "pet", "year": 2024}},
+            {"doc_id": "rocket", "text": "rocket engine thrust", "metadata": {"kind": "space"}},
+        ]}).raise_for_status()
+        r = client.patch(f"{base}/document/cat", json={"metadata": {"year": None, "indoor": True}, "merge": True})
+        assert r.status_code == 200 and r.json() == {"doc_id": "cat", "metadata": {"kind": "pet", "indoor": True}}
+        assert client.patch(f"{base}/document/nope", json={"metadata": {}}).status_code == 404
+        assert client.patch(f"{base}/document/cat", json={"metadata": {"a": {"b": 1}}}).status_code == 400
+        r = client.post(f"{base}/search/batch", json={"queries": [
+            {"query": "kitten", "top_k": 1},
+            {"query": "spaceflight", "top_k": 1, "filter": {"kind": "space"}},
+            {"query": "pets", "filter": {"indoor": True}, "passages": True},
+        ]})
+        assert [q["matches"] for q in r.json()["results"]] == [["cat"], ["rocket"], ["cat"]]
+        assert r.json()["results"][2]["results"][0]["passage"] == "a cat sat on the mat"
+        assert client.post(f"{base}/search/batch", json={"queries": []}).status_code == 422
+        r = client.post(f"{base}/documents/delete", json={"filter": {"kind": "pet"}})
+        assert r.json() == {"status": "ok", "deleted": 2}
+        assert client.post(f"{base}/documents/delete", json={"filter": {}}).status_code == 400
+        assert client.get(f"{base}/status").json()["document_count"] == 1
+    finally:
+        assert client.delete(f"/indexes/{name}").status_code == 200
+
+
+def test_an_index_with_the_multilingual_model_over_http():
+    import uuid
+
+    models = client.get("/models").json()
+    assert models["default"] == "all-MiniLM-L6-v2"
+    assert "paraphrase-multilingual-MiniLM-L12-v2" in [m["name"] for m in models["models"]]
+    name = f"api-{uuid.uuid4().hex[:8]}"
+    r = client.post("/indexes", json={"name": name, "model": "paraphrase-multilingual-MiniLM-L12-v2"})
+    assert r.status_code == 201
+    try:
+        base = f"/indexes/{name}"
+        client.post(f"{base}/upload/bulk", json={"docs": [
+            {"doc_id": "apples", "text": "Apples and pears taste best in autumn."},
+            {"doc_id": "trains", "text": "The train to Berlin leaves at noon."},
+        ]}).raise_for_status()
+        # A German query finds the English document it means.
+        assert client.post(f"{base}/search", json={"query": "Äpfel im Herbst", "top_k": 1}).json()["matches"] == ["apples"]
+        assert client.get(f"{base}/status").json()["embedding_model"] == "paraphrase-multilingual-MiniLM-L12-v2"
+    finally:
+        assert client.delete(f"/indexes/{name}").status_code == 200
+    assert client.post("/indexes", json={"name": f"{name}-x", "model": "nope"}).status_code == 400

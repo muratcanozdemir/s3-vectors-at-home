@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from api import s3vectors as _s3vectors
 from vectorstore.core import (
     DEFAULT_INDEX,
+    MAX_BATCH_QUERIES,
     MAX_PAGE_SIZE,
     MAX_TOP_K,
     IndexAlreadyExistsError,
@@ -16,6 +17,7 @@ from vectorstore.core import (
     IndexWriteConflictError,
     get_store,
 )
+from vectorstore.embedding import DEFAULT_MODEL, MODELS, ModelUnavailableError
 
 
 @asynccontextmanager
@@ -53,6 +55,12 @@ def index_exists(_request: Request, exc: IndexAlreadyExistsError):
     return JSONResponse(status_code=409, content={"detail": f"Index {exc.args[0]!r} already exists"})
 
 
+@app.exception_handler(ModelUnavailableError)
+def model_unavailable(_request: Request, exc: ModelUnavailableError):
+    # The server's setup, not the request: the model's files aren't there.
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
 @app.exception_handler(ValueError)
 def bad_request(_request: Request, exc: ValueError):
     # The store raises ValueError for invalid input (doc_id, metadata,
@@ -80,8 +88,24 @@ class SearchRequest(BaseModel):
     exact: bool = Field(False, description="On an approximate index, compare against every vector instead")
 
 
+class BatchSearchRequest(BaseModel):
+    queries: list[SearchRequest] = Field(..., min_length=1, max_length=MAX_BATCH_QUERIES)
+
+
+class MetadataUpdate(BaseModel):
+    metadata: dict[str, Any]
+    merge: bool = Field(
+        False, description="false: replace the metadata; true: merge into it, a key set to null removing it"
+    )
+
+
+class DeleteByFilter(BaseModel):
+    filter: dict[str, Any] = Field(..., description="Delete every document whose metadata matches; must not be empty")
+
+
 class IndexCreate(BaseModel):
     name: str
+    model: str | None = Field(None, description=f"Embedding model (see GET /models); default {DEFAULT_MODEL}")
     search: Literal["exact", "approximate"] = Field(
         "exact", description="exact (default): every search is exact; approximate: an HNSW graph, much faster on large indexes"
     )
@@ -136,6 +160,22 @@ def _document_routes(router: APIRouter, index_dep):
             raise HTTPException(status_code=404, detail="Document not found")
         return {"status": "deleted"}
 
+    @router.patch("/document/{doc_id}")
+    def update_metadata(doc_id: str, payload: MetadataUpdate, index: str = from_route):
+        metadata = get_store().update_metadata(doc_id, payload.metadata, index=index, merge=payload.merge)
+        if metadata is None:
+            raise HTTPException(status_code=404, detail="Document not found")
+        return {"doc_id": doc_id, "metadata": metadata}
+
+    @router.post("/documents/delete")
+    def delete_by_filter(payload: DeleteByFilter, index: str = from_route):
+        return {"status": "ok", "deleted": get_store().delete_where(payload.filter, index=index)}
+
+    @router.post("/search/batch")
+    def search_batch(req: BatchSearchRequest, index: str = from_route):
+        batches = get_store().search_many([q.model_dump() for q in req.queries], index=index)
+        return {"results": [{"matches": [r["doc_id"] for r in hits], "results": hits} for hits in batches]}
+
     @router.post("/search")
     def search(req: SearchRequest, index: str = from_route):
         results = get_store().search_with_scores(
@@ -158,7 +198,7 @@ def _document_routes(router: APIRouter, index_dep):
             "graph_ready": stats["graph_ready"],
             "segments": stats["segments"],
             "storage_bytes": stats["bytes"],
-            "embedding_model": store.embedding_model_name(),
+            "embedding_model": store.embedding_model_name(index),
             # This worker process's memory for loaded indexes (all of them).
             "cache": store.cache_stats(),
         }
@@ -197,8 +237,21 @@ def create_index(payload: IndexCreate):
     if payload.search == "exact" and any(v is not None for v in params.values()):
         raise HTTPException(status_code=400, detail="m, ef_construction and ef_search apply to approximate search only")
     search = {"mode": payload.search, **params} if payload.search == "approximate" else None
-    get_store().create_index(payload.name, search=search)
+    get_store().create_index(payload.name, search=search, model=payload.model)
     return {"status": "created", "index": payload.name}
+
+
+@app.get("/models")
+def list_models():
+    """The embedding models an index can be created with."""
+    return {
+        "default": DEFAULT_MODEL,
+        "models": [
+            {"name": m.name, "model_id": m.model_id, "revision": m.revision, "max_tokens": m.max_seq_length,
+             "languages": m.languages}
+            for m in MODELS.values()
+        ],
+    }
 
 
 @app.delete("/indexes/{index}")

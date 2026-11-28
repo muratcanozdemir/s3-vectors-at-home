@@ -28,6 +28,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -53,6 +54,12 @@ _ARN_RE = re.compile(
     r"^arn:aws[-a-z0-9]*:s3vectors:[a-z0-9-]+:[0-9]{12}:bucket/([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])"
     r"(?:/index/([a-z0-9][a-z0-9.-]{1,61}[a-z0-9]))?$"
 )
+
+# Tags: AWS's limits for tags on a resource, and the model's TagKey/TagValue.
+MAX_TAGS = 50
+MAX_TAG_KEY_LENGTH = 128
+MAX_TAG_VALUE_LENGTH = 256
+_TAG_PUNCTUATION = set("_.:/=+-@")
 
 # Limits from the service model and AWS's S3 Vectors limits page.
 MAX_DIMENSION = 4096
@@ -150,6 +157,29 @@ def _vector(data, field: str) -> list:
 
 def _encode_token(payload: dict) -> str:
     return base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode()
+
+
+def _tags(tags, required: bool = False) -> dict:
+    """Validated tags: a {key: value} map of at most MAX_TAGS, keys 1-128 and
+    values 0-256 characters of letters, digits, spaces and _.:/=+-@ (the
+    service model's pattern), no key starting with the reserved "aws:"."""
+    if not isinstance(tags, dict) or (required and not tags):
+        raise _invalid("tags takes a non-empty map of tag keys to values" if required else "tags must be a map")
+    if len(tags) > MAX_TAGS:
+        raise _invalid(f"a resource can have at most {MAX_TAGS} tags")
+    for key, value in tags.items():
+        if not isinstance(key, str) or not 1 <= len(key) <= MAX_TAG_KEY_LENGTH or not _tag_text(key):
+            raise _invalid(f"tag key {key!r} must be 1-{MAX_TAG_KEY_LENGTH} letters, digits, spaces or _.:/=+-@")
+        if key.lower().startswith("aws:"):
+            raise _invalid(f"tag key {key!r}: the aws: prefix is reserved")
+        if not isinstance(value, str) or len(value) > MAX_TAG_VALUE_LENGTH or not _tag_text(value):
+            raise _invalid(f"tag value for {key!r} must be up to {MAX_TAG_VALUE_LENGTH} letters, digits, spaces or _.:/=+-@")
+    return dict(tags)
+
+
+def _tag_text(text: str) -> bool:
+    return all(c.isalpha() or c.isnumeric() or unicodedata.category(c).startswith("Z") or c in _TAG_PUNCTUATION
+               for c in text)
 
 
 def _decode_token(token: str | None) -> dict | None:
@@ -365,7 +395,8 @@ class S3VectorsService:
     def create_vector_bucket(self, req: dict) -> dict:
         name = _name(_str(req, "vectorBucketName", 3, 63, required=True), "vectorBucketName")
         encryption = self._encryption(req.get("encryptionConfiguration"))
-        entry = {"name": name, "state": "active", "created": time.time(), "encryption": encryption}
+        tags = _tags(req.get("tags") or {})
+        entry = {"name": name, "state": "active", "created": time.time(), "encryption": encryption, "tags": tags}
         try:
             self._registry._put_conditional(self._registry_key(name), json.dumps(entry).encode(), if_match=None)
         except core._WriteConflict:
@@ -474,6 +505,7 @@ class S3VectorsService:
         config = {
             "nonFilterableMetadataKeys": sorted(set(non_filterable)),
             "encryption": self._encryption(req.get("encryptionConfiguration")),
+            "tags": _tags(req.get("tags") or {}),
         }
         self._require_bucket(bucket)
         store = self._store(bucket)
@@ -516,6 +548,65 @@ class S3VectorsService:
         if info["config"].get("nonFilterableMetadataKeys"):
             out["metadataConfiguration"] = {"nonFilterableMetadataKeys": info["config"]["nonFilterableMetadataKeys"]}
         return {"index": out}
+
+    # -- tags -------------------------------------------------------------------
+
+    def _tag_target(self, arn) -> tuple[str, str | None]:
+        m = _ARN_RE.match(arn) if isinstance(arn, str) else None
+        if not m:
+            raise _invalid("resourceArn is not a vector bucket or index ARN")
+        return m.group(1), m.group(2)
+
+    def _change_tags(self, arn, change) -> dict:
+        """Apply `change(tags) -> tags` to the bucket's or index's tags, by CAS."""
+        bucket, index = self._tag_target(arn)
+        if index is not None:
+            store = self._store(bucket)
+            self._require_bucket(bucket)
+            try:
+                config = store.update_config(index, lambda c: {**c, "tags": change(dict(c.get("tags", {})))})
+            except core.IndexNotFoundError:
+                raise _not_found(f"index {index!r} not found in {bucket!r}") from None
+            return config["tags"]
+        for _ in range(core.INDEX_WRITE_ATTEMPTS):
+            got = self._read_bucket(bucket)
+            if got is None:
+                raise _not_found(f"vector bucket {bucket!r} not found")
+            entry, etag = got
+            tags = change(dict(entry.get("tags", {})))
+            try:
+                self._registry._put_conditional(self._registry_key(bucket), json.dumps({**entry, "tags": tags}).encode(),
+                                                if_match=etag)
+            except core._WriteConflict:
+                continue  # changed meanwhile (tagged, or being deleted): read it again
+            return tags
+        raise S3VectorsError("ServiceUnavailableException", "the vector bucket kept changing; retry", 503)
+
+    def tag_resource(self, req: dict) -> dict:
+        new = _tags(req.get("tags"), required=True)
+
+        def change(tags):
+            merged = {**tags, **new}
+            if len(merged) > MAX_TAGS:
+                raise _invalid(f"a resource can have at most {MAX_TAGS} tags")
+            return merged
+
+        self._change_tags(req.get("resourceArn"), change)
+        return {}
+
+    def untag_resource(self, req: dict) -> dict:
+        keys = req.get("tagKeys")
+        if not isinstance(keys, list) or not keys or not all(isinstance(k, str) for k in keys):
+            raise _invalid("tagKeys takes a non-empty list of tag keys")
+        self._change_tags(req.get("resourceArn"), lambda tags: {k: v for k, v in tags.items() if k not in keys})
+        return {}
+
+    def list_tags_for_resource(self, req: dict) -> dict:
+        bucket, index = self._tag_target(req.get("resourceArn"))
+        if index is not None:
+            self._require_bucket(bucket)
+            return {"tags": self._index_info(self._store(bucket), bucket, index)["config"].get("tags", {})}
+        return {"tags": self._require_bucket(bucket).get("tags", {})}
 
     def list_indexes(self, req: dict) -> dict:
         bucket = self._target_bucket(req)

@@ -20,7 +20,12 @@ import numpy as np
 from minio.error import S3Error
 
 from minio import Minio
-from vectorstore.embedding import DEFAULT_CHUNK_OVERLAP, MODEL_NAME, OnnxEmbedder
+from vectorstore.embedding import (
+    DEFAULT_CHUNK_OVERLAP,
+    DEFAULT_MODEL,
+    OnnxEmbedder,
+    model_spec,
+)
 from vectorstore.filters import FilterIndex, validate_filter, validate_metadata
 from vectorstore.vectors import (
     APPROXIMATE,
@@ -37,6 +42,7 @@ DEFAULT_INDEX = "default"
 MAX_DOC_ID_LENGTH = 512
 MAX_TOP_K = 1000
 MAX_PAGE_SIZE = 1000
+MAX_BATCH_QUERIES = 100
 # Index names: 1-63 of [a-z0-9-], not starting or ending with "-".
 _INDEX_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
@@ -174,6 +180,10 @@ class IndexCorruptError(RuntimeError):
 
 class _WriteConflict(Exception):
     """Internal: one conditional PUT lost a race."""
+
+
+class _DocumentChanged(Exception):
+    """Internal: a document a write was based on changed before it committed."""
 
 
 class _SegmentMissing(Exception):
@@ -411,8 +421,8 @@ class _IndexState:
     fields filters have used, built on the first filtered search.
     """
 
-    __slots__ = ("_filter_entries", "_vector_bytes", "by_id", "dim", "docs", "filters", "metric", "nbytes",
-                 "owner", "raw", "vectors")
+    __slots__ = ("_filter_entries", "_vector_bytes", "by_id", "dim", "docs", "filters", "metric", "model",
+                 "nbytes", "owner", "raw", "vectors")
 
     def __init__(self, dim: int, metric: str = "cosine", raw: bool = False, vectors=None):
         # Vectors are compared by squared L2 distance. For "cosine" they are
@@ -427,6 +437,7 @@ class _IndexState:
         self.by_id: dict[str, int] = {}
         self.owner: dict[int, tuple[int, int]] = {}
         self.filters: FilterIndex | None = None
+        self.model: str | None = None  # a text index's embedding model
         # Estimated memory held, kept up to date by `apply` (see `_batch_bytes`).
         self.nbytes = 0
         self._filter_entries = 0  # filter index entries counted in nbytes
@@ -660,14 +671,16 @@ class _Cached:
 
 
 def _new_manifest(
-    dim: int, incarnation: str, metric: str = "cosine", raw: bool = False, config=None, search=None
+    dim: int, incarnation: str, metric: str = "cosine", raw: bool = False, config=None, search=None, model=None
 ) -> dict:
     # "metric": "cosine" or "euclidean". "raw": the index holds caller-given
     # vectors (S3 Vectors API) rather than unit-length text embeddings.
     # "config": free-form settings of the API that created the index.
     # "search": how it's searched (vectorstore.vectors.search_config);
-    # manifests without one (older ones) are searched exactly.
-    return {
+    # manifests without one (older ones) are searched exactly. "model": the
+    # embedding model of a text index (vectorstore.embedding.MODELS);
+    # without one (older manifests), the default model.
+    manifest = {
         "format": FORMAT,
         "incarnation": incarnation,
         "dim": dim,
@@ -680,6 +693,9 @@ def _new_manifest(
         "segments": [],
         "writers": {},
     }
+    if model is not None:
+        manifest["model"] = model
+    return manifest
 
 
 def _encode_manifest(manifest: dict) -> bytes:
@@ -754,6 +770,7 @@ class VectorStore:
         graph_build: str = "background",
         graph_builder: ThreadPoolExecutor | None = None,
         graph_build_threads: int | None = None,
+        embedder_factory=None,
     ):
         """`prefix`, `default_index`, `index_name_re` and `raw_vectors` let one
         bucket hold several independent namespaces of indexes (the S3
@@ -782,6 +799,10 @@ class VectorStore:
         "off" never builds them: approximate indexes are searched exactly
         (for short-lived processes such as the CLI, which would otherwise
         wait at exit for a graph nobody will use).
+
+        `embedder` is the default model's embedder; `embedder_factory(name)`
+        loads another model's the first time an index created with it is
+        used (default: OnnxEmbedder.from_hub).
         """
         if compaction not in ("background", "inline", "off"):
             raise ValueError("compaction must be 'background', 'inline' or 'off'")
@@ -793,7 +814,12 @@ class VectorStore:
         self._raw = raw_vectors
         self._chunk_overlap = chunk_overlap
         self._client = client
-        self._embedder = embedder
+        self._embedders: dict[str, object] = {}
+        if embedder is not None:
+            self._embedders[getattr(embedder, "name", DEFAULT_MODEL)] = embedder
+        self._embedder_factory = embedder_factory or OnnxEmbedder.from_hub
+        self._embedders_lock = threading.Lock()
+        self._dims: dict[str, int] = {}
         self._bucket = bucket
         self._lock = threading.Lock()
         self._io = io_pool or ThreadPoolExecutor(max_workers=io_workers, thread_name_prefix="vectorstore-io")
@@ -802,7 +828,6 @@ class VectorStore:
         self._graph_build = graph_build
         self._graph_builder = graph_builder
         self._graph_build_threads = graph_build_threads or build_threads_from_env()
-        self._dim: int | None = None
         # Identifies this store's writes in manifests; see `_commit`.
         self._writer_id = uuid.uuid4().hex[:16]
         self._write_counter = 0
@@ -933,24 +958,47 @@ class VectorStore:
             except Exception:
                 logger.warning("could not delete %s; a later compaction will", key, exc_info=True)
 
-    def _embed_many(self, texts: list[str]) -> np.ndarray:
-        vecs = self._embedder.encode(texts, normalize_embeddings=True)
+    def _embedder(self, model: str = DEFAULT_MODEL):
+        """Model `model`'s embedder, loaded on first use (outside the index
+        lock: loading a model takes seconds). Raises ModelUnavailableError."""
+        embedder = self._embedders.get(model)
+        if embedder is None:
+            model_spec(model)  # ValueError for an unknown name
+            with self._embedders_lock:
+                embedder = self._embedders.get(model)
+                if embedder is None:
+                    embedder = self._embedders[model] = self._embedder_factory(model)
+        return embedder
+
+    def _embed_many(self, texts: list[str], model: str = DEFAULT_MODEL) -> np.ndarray:
+        vecs = self._embedder(model).encode(texts, normalize_embeddings=True)
         return np.asarray(vecs, dtype=np.float32).reshape(len(texts), -1)
 
-    def _embed(self, text: str) -> np.ndarray:
-        return self._embed_many([text])[0]
+    def _embed(self, text: str, model: str = DEFAULT_MODEL) -> np.ndarray:
+        return self._embed_many([text], model)[0]
 
-    def _chunk_spans(self, text: str) -> list[tuple[int, int]]:
+    def _chunk_spans(self, text: str, model: str = DEFAULT_MODEL) -> list[tuple[int, int]]:
         """Spans of `text` to embed one vector each (see OnnxEmbedder.chunk_spans)."""
-        split = getattr(self._embedder, "chunk_spans", None)
+        split = getattr(self._embedder(model), "chunk_spans", None)
         if self._chunk_overlap is None or split is None:
             return [(0, len(text))]
         return split(text, self._chunk_overlap) or [(0, len(text))]
 
-    def _embedding_dim(self) -> int:
-        if self._dim is None:
-            self._dim = int(self._embed("dimension probe").shape[0])
-        return self._dim
+    def _embedding_dim(self, model: str = DEFAULT_MODEL) -> int:
+        if model not in self._dims:
+            self._dims[model] = int(self._embed("dimension probe", model).shape[0])
+        return self._dims[model]
+
+    def _index_model(self, index: str) -> str:
+        """The embedding model of text index `index`. From the cache when it
+        holds the index, without a request: a model is fixed for an index's
+        lifetime, and writers and searches re-check it under the lock in
+        case the index was re-created with another model meanwhile."""
+        cached = self._cache.get(index)
+        if cached is None:
+            with self._lock:
+                cached = self._ensure(index)
+        return cached.state.model or DEFAULT_MODEL
 
     def _new_state(self, manifest: dict) -> "_IndexState":
         dim = manifest["dim"]
@@ -972,7 +1020,9 @@ class VectorStore:
                 build_threads=self._graph_build_threads,
                 build=self._graph_build != "off",
             )
-        return _IndexState(dim, manifest.get("metric", "cosine"), manifest.get("raw", False), vectors)
+        state = _IndexState(dim, manifest.get("metric", "cosine"), manifest.get("raw", False), vectors)
+        state.model = manifest.get("model") or (None if manifest.get("raw") else DEFAULT_MODEL)
+        return state
 
     # -- the in-memory cache ----------------------------------------------------
     # Every change to `self._cache` goes through these, so the process-wide
@@ -1104,12 +1154,16 @@ class VectorStore:
                 continue  # someone else created it first: use theirs
         raise IndexWriteConflictError("index kept changing while being created; retry the operation")
 
-    def _create(self, name: str, dim: int, records: list[tuple], metric: str = "cosine", config=None, search=None):
+    def _create(
+        self, name: str, dim: int, records: list[tuple], metric: str = "cosine", config=None, search=None, model=None
+    ):
         """Create the manifest, with `records` (seq None) as its first segment.
 
         Raises _WriteConflict if the index already exists.
         """
-        manifest = _new_manifest(dim, uuid.uuid4().hex[:16], metric, self._raw, config, search)
+        if model is None and not self._raw:
+            model = DEFAULT_MODEL
+        manifest = _new_manifest(dim, uuid.uuid4().hex[:16], metric, self._raw, config, search, model)
         seg_key = None
         if records:
             blob = _encode_segment(dim, records)
@@ -1409,7 +1463,13 @@ class VectorStore:
         return sorted(names)
 
     def create_index(
-        self, name: str, dim: int | None = None, metric: str = "cosine", config=None, search: dict | None = None
+        self,
+        name: str,
+        dim: int | None = None,
+        metric: str = "cosine",
+        config=None,
+        search: dict | None = None,
+        model: str | None = None,
     ) -> None:
         """Create an empty index. `dim` defaults to the embedder's.
 
@@ -1417,18 +1477,28 @@ class VectorStore:
         `index_info`) matter to raw-vector indexes; text indexes are cosine.
         `search` is {"mode": "exact"} (the default) or {"mode": "approximate",
         and optionally "m", "ef_construction", "ef_search"}: see
-        vectorstore.vectors. It's fixed for the index's lifetime.
+        vectorstore.vectors. It's fixed for the index's lifetime, as is a
+        text index's embedding `model` (a name in vectorstore.embedding.MODELS;
+        default: the default model), which is loaded here, so a model this
+        server can't run fails now (ModelUnavailableError), not on first use.
         """
         self._check_name(name)
         if metric not in ("cosine", "euclidean"):
             raise ValueError("metric must be 'cosine' or 'euclidean'")
         search = dict(search or {})
         search = search_config(search.pop("mode", None), **search)
+        if self._raw:
+            if model is not None:
+                raise ValueError("indexes of caller-given vectors have no embedding model")
+        else:
+            model = model or DEFAULT_MODEL
+            model_spec(model)
+            dim = dim or self._embedding_dim(model)
         if name == self._default or self._etag(self._v3key(name)) is not None:
             raise IndexAlreadyExistsError(name)
         with self._lock:
             try:
-                self._create(name, dim or self._embedding_dim(), [], metric, config, search)
+                self._create(name, dim or self._embedding_dim(), [], metric, config, search, model)
             except _WriteConflict:
                 raise IndexAlreadyExistsError(name) from None
 
@@ -1448,7 +1518,31 @@ class VectorStore:
             "created": m.get("created", 0.0),
             "config": m.get("config", {}),
             "search": m.get("search") or search_config(),
+            "model": None if m.get("raw") else m.get("model") or DEFAULT_MODEL,
         }
+
+    def update_config(self, name: str, change) -> dict:
+        """Apply `change(config) -> new config` to index `name`'s config, by
+        compare-and-swap on its manifest (retrying if another writer got
+        there first, with `change` applied to the newer config). Returns the
+        new config. Writers and compaction CAS the manifest too, so a config
+        change and a concurrent write can't overwrite each other."""
+        self._check_name(name)
+        mkey = self._mkey(name)
+        for attempt in range(INDEX_WRITE_ATTEMPTS):
+            with self._lock:
+                cached = self._ensure(name, stale=attempt > 0)
+                manifest = cached.manifest
+                config = change(json.loads(json.dumps(manifest.get("config", {}))))  # change a copy
+                new = {**manifest, "config": config}
+                try:
+                    etag = self._put_conditional(mkey, _encode_manifest(new), if_match=cached.etag)
+                except _WriteConflict:
+                    time.sleep(random.uniform(0, INDEX_WRITE_BACKOFF_CAP_S))
+                    continue
+                self._cache_put(name, _Cached(etag, new, cached.state, cached.applied))
+                return config
+        raise IndexWriteConflictError(f"index {name!r} kept changing; retry the update")
 
     def delete_index(self, name: str) -> None:
         """Delete a named index and its segments.
@@ -1640,9 +1734,10 @@ class VectorStore:
         if not batch:
             return 0
         doc_ids = list(batch)
-        spans = {d: self._chunk_spans(batch[d][0]) for d in doc_ids}
+        model = self._index_model(index)
+        spans = {d: self._chunk_spans(batch[d][0], model) for d in doc_ids}
         pieces = [batch[d][0] if len(spans[d]) == 1 else batch[d][0][a:b] for d in doc_ids for a, b in spans[d]]
-        vecs = self._embed_many(pieces)
+        vecs = self._embed_many(pieces, model)
         records, row = [], 0
         for d in doc_ids:
             chunked = [list(sp) for sp in spans[d]] if len(spans[d]) > 1 else None
@@ -1651,6 +1746,8 @@ class VectorStore:
         labels = [(d, chunk_label(d, i)) for d in doc_ids for i in range(len(spans[d]))]
 
         def check(state: _IndexState) -> bool:
+            if state.model != model:  # deleted and re-created with another model meanwhile
+                raise IndexWriteConflictError(f"index {index!r} was re-created with another model; retry the upload")
             if vecs.shape[1] != state.dim:
                 raise ValueError(f"embedding dimension {vecs.shape[1]} doesn't match index {index!r} ({state.dim})")
             for doc_id, label in labels:
@@ -1708,6 +1805,91 @@ class VectorStore:
         self._after_write(index)
         return found
 
+    def update_metadata(
+        self, doc_id: str, metadata: dict, index: str = DEFAULT_INDEX, merge: bool = False
+    ) -> dict | None:
+        """Replace a document's metadata, keeping its text and vectors: nothing
+        is embedded again. With `merge`, `metadata` is merged into the current
+        metadata instead, and a key set to None removes it (JSON merge patch).
+        Returns the new metadata, or None if there's no such document.
+
+        Atomic like any write: if another writer changes the document between
+        reading and committing, the update is redone on top of its version,
+        so a merge never loses a concurrent change to other keys.
+        """
+        self._check_name(index)
+        validate_doc_id(doc_id)
+        if not isinstance(metadata, dict):
+            raise ValueError("metadata must be a JSON object")  # noqa: TRY004 -- API maps ValueError to 400
+        if not merge:
+            new_metadata = validate_metadata(metadata)
+        for _ in range(INDEX_WRITE_ATTEMPTS):
+            with self._lock:
+                state = self._ensure(index).state
+                key = state.by_id.get(doc_id)
+                if key is None:
+                    return None
+                doc = state.docs[key]
+                seen = (doc["text"], doc["metadata"], doc.get("spans"))
+                if merge:
+                    patched = dict(doc["metadata"])
+                    for k, v in metadata.items():
+                        if v is None:
+                            patched.pop(k, None)
+                        else:
+                            patched[k] = v
+                    new_metadata = validate_metadata(patched)
+                labels = np.array([key, *doc.get("labels", ())], dtype=np.int64)
+                vectors = state.vectors.get(labels)
+                if state.raw and state.metric == "cosine":
+                    vectors = doc["vector"].reshape(1, -1)  # the vector as given, not its unit-length copy
+                record = (None, doc_id, doc["text"], new_metadata, (vectors, 0), doc.get("spans"))
+
+                def check(state: _IndexState, seen=seen) -> bool:
+                    current = state.docs.get(state.by_id.get(doc_id, -1))
+                    if current is None or (current["text"], current["metadata"], current.get("spans")) != seen:
+                        raise _DocumentChanged
+                    return True
+
+                try:
+                    self._commit(index, [record], check)
+                except _DocumentChanged:
+                    continue  # read it again and redo the update on the new version
+            self._after_write(index)
+            return _copy_metadata(new_metadata)
+        raise IndexWriteConflictError(f"document {doc_id!r} kept changing; retry the update")
+
+    def delete_where(self, filter: dict, index: str = DEFAULT_INDEX) -> int:
+        """Delete every document whose metadata matches `filter`, as one
+        write. Returns how many were deleted. A document changed by another
+        writer meanwhile is deleted only if its new version still matches.
+        An empty filter is refused: delete the index instead."""
+        self._check_name(index)
+        if not filter:
+            raise ValueError("delete by filter needs a non-empty filter (to delete everything, delete the index)")
+        validate_filter(filter)
+        for _ in range(INDEX_WRITE_ATTEMPTS):
+            with self._lock:
+                state = self._ensure(index).state
+                keys = state.matching(filter)
+                doc_ids = [state.docs[k]["doc_id"] for k in keys]
+                if not doc_ids:
+                    return 0
+                expected = set(keys)
+
+                def check(state: _IndexState, expected=expected) -> bool:
+                    if state.matching(filter) != expected:
+                        raise _DocumentChanged
+                    return True
+
+                try:
+                    self._commit(index, [(None, d, None, None, None, None) for d in doc_ids], check)
+                except _DocumentChanged:
+                    continue
+            self._after_write(index)
+            return len(doc_ids)
+        raise IndexWriteConflictError("the matching documents kept changing; retry the delete")
+
     def search(
         self, query: str, top_k: int = 5, index: str = DEFAULT_INDEX, filter: dict | None = None, exact: bool = False
     ) -> list[str]:
@@ -1742,17 +1924,52 @@ class VectorStore:
         self._check_name(index)
         if filter:
             validate_filter(filter)
-        qv = np.expand_dims(self._embed(query), axis=0)
+        return self.search_many([{"query": query, "top_k": top_k, "filter": filter, "passages": passages,
+                                   "exact": exact}], index=index)[0]
+
+    def search_many(self, queries: list[dict], index: str = DEFAULT_INDEX) -> list[list[dict]]:
+        """Several searches of one index at once: each of `queries` is
+        {"query", and optionally "top_k", "filter", "passages", "exact"}, as
+        `search_with_scores` takes them. Returns each one's results, in
+        order. Faster than one by one: the queries are embedded in one call.
+        Everything is validated first, so one bad query fails them all."""
+        self._check_name(index)
+        if not 1 <= len(queries) <= MAX_BATCH_QUERIES:
+            raise ValueError(f"a batch takes 1 to {MAX_BATCH_QUERIES} queries")
+        reqs = []
+        for i, q in enumerate(queries):
+            text, top_k = q.get("query"), q.get("top_k", 5)
+            if not isinstance(text, str):
+                raise ValueError(f"query {i}: query must be a string")  # noqa: TRY004 -- API maps ValueError to 400
+            require_unicode(text, f"query {i}")
+            if isinstance(top_k, bool) or not isinstance(top_k, int) or not 1 <= top_k <= MAX_TOP_K:
+                raise ValueError(f"top_k must be between 1 and {MAX_TOP_K}")
+            if q.get("filter"):
+                validate_filter(q["filter"])
+            reqs.append((text, top_k, q.get("filter") or None, bool(q.get("passages")), bool(q.get("exact"))))
+        model = self._index_model(index)
+        vectors = self._embed_many([r[0] for r in reqs], model)
         with self._lock:
             state = self._ensure(index).state
+        if state.model != model:  # re-created with another model since: embed again, once
+            model = state.model
+            vectors = self._embed_many([r[0] for r in reqs], model)
+        with self._lock:
+            state = self._ensure(index).state
+            if state.model != model:
+                raise IndexWriteConflictError(f"index {index!r} keeps being re-created; retry the search")
             out = []
-            for d, doc, chunk in state.search(qv, top_k, filter, exact):
-                hit = {"doc_id": doc["doc_id"], "score": float(1.0 - d / 2.0), "metadata": _copy_metadata(doc["metadata"])}
-                if passages:
-                    start, end = doc["spans"][chunk] if "spans" in doc else (0, len(doc["text"]))
-                    hit["passage"] = doc["text"][start:end]
-                    hit["span"] = [start, end]
-                out.append(hit)
+            for (_, top_k, flt, passages, exact), qv in zip(reqs, vectors):
+                hits = []
+                for d, doc, chunk in state.search(qv[None, :], top_k, flt, exact):
+                    hit = {"doc_id": doc["doc_id"], "score": float(1.0 - d / 2.0),
+                           "metadata": _copy_metadata(doc["metadata"])}
+                    if passages:
+                        start, end = doc["spans"][chunk] if "spans" in doc else (0, len(doc["text"]))
+                        hit["passage"] = doc["text"][start:end]
+                        hit["span"] = [start, end]
+                    hits.append(hit)
+                out.append(hits)
             return out
 
     def count_documents(self, index: str = DEFAULT_INDEX) -> int:
@@ -1760,8 +1977,10 @@ class VectorStore:
         with self._lock:
             return len(self._ensure(index).state.docs)
 
-    def embedding_model_name(self) -> str:
-        return MODEL_NAME
+    def embedding_model_name(self, index: str = DEFAULT_INDEX) -> str:
+        """The embedding model text index `index` was created with."""
+        self._check_name(index)
+        return self._index_model(index)
 
 
 _gc_pause_lock = threading.Lock()

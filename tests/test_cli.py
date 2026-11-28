@@ -115,3 +115,17 @@ def test_cli_backup_and_restore(tmp_path):
         assert result.returncode == 1 and "exist already" in result.stderr
     finally:
         run_cli(["indexes", "delete", name])
+
+
+def test_cli_update_metadata_and_delete_by_filter():
+    name = f"cli-{uuid.uuid4().hex[:8]}"
+    run_cli(["indexes", "create", name])
+    try:
+        run_cli(["upload", "--index", name, "--doc-id", "a", "--text", "cats", "--metadata", '{"k": 1, "tag": "x"}'])
+        run_cli(["upload", "--index", name, "--doc-id", "b", "--text", "dogs", "--metadata", '{"tag": "x"}'])
+        out = run_cli(["update-metadata", "--index", name, "--doc-id", "a", "--metadata", '{"k": null}', "--merge"])
+        assert out == '{"tag": "x"}'
+        assert run_cli(["delete", "--index", name, "--filter", '{"tag": "x"}']) == "Deleted 2 document(s)"
+        assert "all-MiniLM-L6-v2 (default)" in run_cli(["models"])
+    finally:
+        run_cli(["indexes", "delete", name])
