@@ -137,6 +137,41 @@ The fact is in the middle of the handbook, far past its first 256 tokens. It's f
 
 `S3VAH_CHUNK_OVERLAP` sets the overlap, or turns chunking off (see [Configuration](configuration.md#server)). The setting applies to documents as they are written: documents written earlier keep the vectors they have until they are written again.
 
+## Batch search
+
+Up to 100 searches of one index in one request. Each takes the same fields as `/search`, and the results come back in the same order. It's faster than one search at a time, because all the queries are embedded in one call. Every query is validated first, so one bad query rejects the whole batch.
+
+```bash
+curl -sf -X POST localhost:8000/indexes/papers/search/batch -H 'content-type: application/json' -d '{"queries": [
+  {"query": "neural networks for pictures", "top_k": 1},
+  {"query": "graph learning", "top_k": 1, "filter": {"year": {"$lt": 2018}}}
+]}' | jq -e '[.results[].matches] == [["resnet"], ["gcn"]]'
+```
+
+```json
+{"results": [{"matches": ["resnet"], "results": [...]}, {"matches": ["gcn"], "results": [...]}]}
+```
+
+## Updating metadata
+
+`PATCH /document/{doc_id}` changes a document's metadata and keeps its text. Nothing is embedded again, so it's much cheaper than uploading the document again.
+
+```bash
+# Replace the metadata:
+curl -sf -X PATCH localhost:8000/indexes/papers/document/gcn -H 'content-type: application/json' \
+  -d '{"metadata": {"year": 2016, "tags": ["graphs", "semi-supervised"]}}' | jq -e '.metadata.tags | length == 2'
+# Or merge into it: listed keys are set, a null removes one.
+curl -sf -X PATCH localhost:8000/indexes/papers/document/gcn -H 'content-type: application/json' \
+  -d '{"metadata": {"cited": true, "tags": null}, "merge": true}' | jq -e '.metadata == {"year": 2016, "cited": true}'
+```
+
+```json
+{"doc_id": "gcn", "metadata": {"year": 2016, "cited": true}}
+```
+
+- **Rules:** the result must follow the same metadata rules as an upload. A missing document is a 404.
+- **Concurrent writes:** if another writer changes the document at the same moment, the update is applied on top of their version, so a merge never loses their change to other keys.
+
 ## Reading, listing and deleting
 
 ```bash
@@ -154,6 +189,38 @@ curl -sf -X DELETE localhost:8000/indexes/papers/document/gcn
 - `GET /documents` lists in `doc_id` order (by code point). `text_preview` is the first 64 characters.
 - `skip` (≥ 0) and `limit` (0–1000, default 100) page through the list.
 - Getting or deleting a missing document is a 404.
+
+**Deleting by filter.** `POST /documents/delete` deletes every document whose metadata matches a [filter](filters.md), as one write, and says how many it deleted.
+
+```bash
+curl -sf -X POST localhost:8000/indexes/papers/upload -H 'content-type: application/json' \
+  -d '{"doc_id": "draft", "text": "an unfinished idea", "metadata": {"draft": true}}'
+curl -sf -X POST localhost:8000/indexes/papers/documents/delete -H 'content-type: application/json' \
+  -d '{"filter": {"draft": true}}' | jq -e '.deleted == 1'
+```
+
+- **Empty filters** are refused with a 400. To delete everything, delete the index.
+- **Concurrent writes:** a document that another writer changes at the same moment is deleted only if its new version still matches.
+
+## Embedding models
+
+Each index embeds with one model, chosen when the index is created; the `default` index and older indexes use the default model. `GET /models` lists the choices:
+
+| Model | Languages | Window | Dimensions |
+|---|---|---|---|
+| `all-MiniLM-L6-v2` (default) | English | 256 tokens | 384 |
+| `paraphrase-multilingual-MiniLM-L12-v2` | 50+ languages | 128 tokens | 384 |
+
+<!-- docs-test: skip -->
+```bash
+curl -sf -X POST localhost:8000/indexes -H 'content-type: application/json' \
+  -d '{"name": "mixed-languages", "model": "paraphrase-multilingual-MiniLM-L12-v2"}'
+```
+
+- **Across languages:** with the multilingual model, a query in one language finds documents in another; "Äpfel im Herbst" finds "Apples and pears taste best in autumn."
+- **Chunking** follows the model: longer texts are split into chunks of its window.
+- **Download size:** each model is downloaded on first use. The multilingual one is ~470 MB, and takes about that much memory in every worker once an index uses it.
+- **In Docker,** only the default model is built in, because the image runs offline. Add others when building it: `docker build --build-arg S3VAH_EXTRA_MODELS=paraphrase-multilingual-MiniLM-L12-v2 .` Creating an index with a model the server can't load is a 503 that says so.
 
 ## Status and compaction
 
@@ -214,4 +281,4 @@ Errors come back as `{"detail": ...}` with these status codes:
 | 409 | creating an index that already exists |
 | 422 | a malformed body or a parameter out of range, such as `top_k: 0` (FastAPI's validation format) |
 | 500 | the stored data is unreadable (`IndexCorruptError`); this is a server-side problem, not a bad request |
-| 503 | a write lost to concurrent writers for 30 seconds. It wasn't applied, so retry after `Retry-After` seconds. |
+| 503 | an embedding model this server can't load (see [Embedding models](#embedding-models)); or a write lost to concurrent writers for 30 seconds. It wasn't applied, so retry after `Retry-After` seconds. |

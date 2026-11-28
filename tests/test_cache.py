@@ -54,7 +54,7 @@ def test_the_estimate_is_the_same_document_by_document_or_in_one_batch():
     """apply adds a batch's estimate at once but subtracts document by
     document; the two must agree or the total drifts."""
     store = _store(client=None)
-    store._embedder.window = 3
+    store._embedder().window = 3
     store.create_index("a")
     docs = [(f"d{i}", "word " * (i % 9), {"k": i, "tags": ["x"] * (i % 4)}) for i in range(40)]
     store.add_documents(docs, index="a")

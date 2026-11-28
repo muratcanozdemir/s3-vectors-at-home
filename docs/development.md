@@ -44,14 +44,16 @@ Write examples that check what they show: `curl -sf … | jq -e '…'` for HTTP,
 
 Embeddings run on ONNX Runtime, with no PyTorch.
 
-- **Compatibility:** `vectorstore/embedding.py` reproduces sentence-transformers' `all-MiniLM-L6-v2` pipeline from the model files, pinned to an exact Hugging Face revision. `tests/test_embedding.py` checks it against reference vectors made by sentence-transformers, so new vectors stay compatible with ones stored earlier.
-- **Changing the model or revision:**
-  1. Update both `MODEL_REVISION` and the CI cache key.
-  2. Regenerate the reference vectors:
+- **Compatibility:** `vectorstore/embedding.py` reproduces sentence-transformers' pipeline (Transformer plus mean pooling) from each model's files, pinned to an exact Hugging Face revision in `MODELS`. `tests/test_embedding.py` checks every model against reference vectors made by sentence-transformers, so new vectors stay compatible with ones stored earlier.
+- **Adding a model, or changing a revision:**
+  1. Add or edit its entry in `MODELS`: a sentence-transformers model with mean pooling and an `onnx/model.onnx` in its repo. Note its padding token and `max_seq_length`.
+  2. Update the CI cache key, which names every pinned revision.
+  3. Generate its reference vectors. A CPU-only PyTorch keeps the download small:
 
 <!-- docs-test: skip -->
 ```bash
-uv run --with sentence-transformers==6.0.0 python scripts/make_embedding_fixture.py
+uv run --with sentence-transformers==6.0.0 --with "torch==2.*" --index https://download.pytorch.org/whl/cpu \
+  --index-strategy unsafe-best-match python scripts/make_embedding_fixture.py MODEL_NAME
 ```
 
 ## Dependencies

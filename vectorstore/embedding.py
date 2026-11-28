@@ -13,19 +13,76 @@ upstream can't silently change the vectors.
 """
 
 import os
+from dataclasses import dataclass
 
 import numpy as np
 import onnxruntime as ort
 from huggingface_hub import hf_hub_download
+from huggingface_hub.errors import LocalEntryNotFoundError
 from tokenizers import Tokenizer
 
-MODEL_ID = "sentence-transformers/all-MiniLM-L6-v2"
-MODEL_NAME = MODEL_ID.split("/", 1)[1]
-MODEL_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
-# sentence-transformers' max_seq_length for this model. The repo's
-# tokenizer.json defaults to truncating *and padding* to 128 tokens; both
-# are overridden below to match sentence-transformers.
-MAX_SEQ_LENGTH = 256
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """A text-embedding model the server can run: a sentence-transformers
+    model whose pipeline is a Transformer plus mean pooling, with ONNX
+    weights in its Hugging Face repo, pinned to an exact revision.
+    `max_seq_length` is sentence-transformers' setting for it, and
+    `pad_token` its tokenizer's padding token."""
+
+    name: str
+    model_id: str
+    revision: str
+    max_seq_length: int
+    pad_token: str
+    languages: str
+
+
+# Models an index can be created with. Each is checked against reference
+# vectors made by sentence-transformers (tests/test_embedding.py). Adding one
+# means pinning its revision and generating its fixture
+# (scripts/make_embedding_fixture.py).
+MODELS = {
+    spec.name: spec
+    for spec in (
+        ModelSpec(
+            "all-MiniLM-L6-v2",
+            "sentence-transformers/all-MiniLM-L6-v2",
+            "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+            # The repo's tokenizer.json defaults to truncating *and padding*
+            # to 128 tokens; both are overridden to match sentence-transformers.
+            256,
+            "[PAD]",
+            "English",
+        ),
+        ModelSpec(
+            "paraphrase-multilingual-MiniLM-L12-v2",
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+            "e8f8c211226b894fcb81acc59f3b34ba3efd5f42",
+            128,
+            "<pad>",
+            "50+ languages",
+        ),
+    )
+}
+DEFAULT_MODEL = "all-MiniLM-L6-v2"
+# The default model's, kept for callers of earlier versions.
+MODEL_NAME = DEFAULT_MODEL
+MODEL_ID = MODELS[DEFAULT_MODEL].model_id
+MODEL_REVISION = MODELS[DEFAULT_MODEL].revision
+MAX_SEQ_LENGTH = MODELS[DEFAULT_MODEL].max_seq_length
+
+
+class ModelUnavailableError(RuntimeError):
+    """The model's files aren't in the local Hugging Face cache and can't be
+    downloaded (HF_HUB_OFFLINE=1, as in the Docker image, or no network)."""
+
+
+def model_spec(name: str) -> ModelSpec:
+    spec = MODELS.get(name)
+    if spec is None:
+        raise ValueError(f"unknown embedding model {name!r}; available: {', '.join(MODELS)}")
+    return spec
 DEFAULT_BATCH_SIZE = 32
 # Tokens consecutive chunks of a long text share (see `chunk_spans`).
 DEFAULT_CHUNK_OVERLAP = 32
@@ -46,11 +103,16 @@ class OnnxEmbedder:
         max_seq_length: int = MAX_SEQ_LENGTH,
         batch_size: int = DEFAULT_BATCH_SIZE,
         threads: int | None = None,
+        pad_token: str = "[PAD]",
+        name: str = DEFAULT_MODEL,
     ):
+        self.name = name
         tok = Tokenizer.from_file(tokenizer_path)
         tok.enable_truncation(max_length=max_seq_length)
-        pad_id = tok.token_to_id("[PAD]")
-        tok.enable_padding(pad_id=0 if pad_id is None else pad_id, pad_token="[PAD]")  # pad to batch's longest
+        pad_id = tok.token_to_id(pad_token)
+        if pad_id is None:
+            raise ValueError(f"the tokenizer has no padding token {pad_token!r}")
+        tok.enable_padding(pad_id=pad_id, pad_token=pad_token)  # pad to the batch's longest
         self._tok = tok
         # A second, untruncated tokenizer to measure and split long texts.
         self._splitter = Tokenizer.from_file(tokenizer_path)
@@ -71,17 +133,26 @@ class OnnxEmbedder:
         self._dim = int(self._session.get_outputs()[0].shape[-1])
 
     @classmethod
-    def from_hub(cls, model_id: str = MODEL_ID, revision: str = MODEL_REVISION, **kwargs) -> "OnnxEmbedder":
-        """Download (or reuse from the Hugging Face cache) the pinned model files.
+    def from_hub(cls, name: str = DEFAULT_MODEL, **kwargs) -> "OnnxEmbedder":
+        """Download (or reuse from the Hugging Face cache) model `name`'s
+        pinned files (see MODELS).
 
         S3VAH_EMBED_THREADS caps ONNX Runtime's threads per process; set it to
         roughly cores / workers when running several API workers.
         """
+        spec = model_spec(name)
         if "threads" not in kwargs and os.environ.get("S3VAH_EMBED_THREADS"):
             kwargs["threads"] = int(os.environ["S3VAH_EMBED_THREADS"])
-        model = hf_hub_download(model_id, "onnx/model.onnx", revision=revision)
-        tokenizer = hf_hub_download(model_id, "tokenizer.json", revision=revision)
-        return cls(model, tokenizer, **kwargs)
+        try:
+            model = hf_hub_download(spec.model_id, "onnx/model.onnx", revision=spec.revision)
+            tokenizer = hf_hub_download(spec.model_id, "tokenizer.json", revision=spec.revision)
+        except LocalEntryNotFoundError:
+            raise ModelUnavailableError(
+                f"embedding model {name!r} isn't downloaded, and downloading is off (HF_HUB_OFFLINE) or failed. "
+                f"In Docker, build the image with --build-arg S3VAH_EXTRA_MODELS={name}"
+            ) from None
+        kwargs.setdefault("max_seq_length", spec.max_seq_length)
+        return cls(model, tokenizer, pad_token=spec.pad_token, name=name, **kwargs)
 
     def get_sentence_embedding_dimension(self) -> int:
         return self._dim

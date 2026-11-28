@@ -121,6 +121,10 @@ class FlatVectors:
         if len(labels):
             self._index.remove_ids(labels)
 
+    def get(self, labels: np.ndarray) -> np.ndarray:
+        """The stored vectors of `labels` (all present), as a new (n, dim) array."""
+        return self._index.reconstruct_batch(labels)
+
     def search(self, q: np.ndarray, k: int, allowed=None, exact: bool = False):
         """(squared L2 distances, labels), closest first, of up to k vectors
         (among the `allowed` labels, a collection, if given)."""
@@ -243,6 +247,11 @@ class HnswVectors:
                 self._dead += 1
             self._row_of[label] = row
         self._maybe_build()
+
+    def get(self, labels: np.ndarray) -> np.ndarray:
+        """The stored vectors of `labels` (all present), as a new (n, dim) array."""
+        rows = np.fromiter(map(self._row_of.__getitem__, labels.tolist()), np.int64, len(labels))
+        return np.array(self._view()[rows])
 
     def remove(self, labels: np.ndarray) -> None:
         for label in labels.tolist():

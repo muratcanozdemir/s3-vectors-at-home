@@ -491,3 +491,64 @@ def test_vectors_survive_compaction_and_a_cold_reload_bit_exact(server, s3v):
         assert np.array_equal(np.array(v["data"]["float32"], dtype=np.float32), vecs[v["key"]])
     q = cold.query_vectors({"vectorBucketName": bucket, "indexName": index, "queryVector": {"float32": vecs["k9"].tolist()}, "topK": 1, "returnDistance": True})
     assert q["vectors"][0]["key"] == "k9" and abs(q["vectors"][0]["distance"]) < 1e-6
+
+
+# -- tags ------------------------------------------------------------------------------
+
+
+def test_tags_on_buckets_and_indexes_through_the_sdk(s3v):
+    name = f"bucket-{next(_n)}"
+    bucket_arn = s3v.create_vector_bucket(vectorBucketName=name, tags={"team": "search", "env": "dev"})["vectorBucketArn"]
+    index_arn = s3v.create_index(vectorBucketName=name, indexName="tagged", dataType="float32", dimension=3,
+                                 distanceMetric="cosine", tags={"owner": "ana"})["indexArn"]
+    assert s3v.list_tags_for_resource(resourceArn=bucket_arn)["tags"] == {"team": "search", "env": "dev"}
+    assert s3v.list_tags_for_resource(resourceArn=index_arn)["tags"] == {"owner": "ana"}
+    s3v.tag_resource(resourceArn=index_arn, tags={"owner": "bo", "cost-center": "rd-7/1"})
+    assert s3v.list_tags_for_resource(resourceArn=index_arn)["tags"] == {"owner": "bo", "cost-center": "rd-7/1"}
+    s3v.untag_resource(resourceArn=index_arn, tagKeys=["owner", "missing"])
+    assert s3v.list_tags_for_resource(resourceArn=index_arn)["tags"] == {"cost-center": "rd-7/1"}
+    s3v.untag_resource(resourceArn=bucket_arn, tagKeys=["env"])
+    assert s3v.list_tags_for_resource(resourceArn=bucket_arn)["tags"] == {"team": "search"}
+    # Tagging an index rewrites its manifest: its vectors are unaffected.
+    s3v.put_vectors(vectorBucketName=name, indexName="tagged", vectors=[{"key": "k", "data": {"float32": [1, 0, 0]}}])
+    s3v.tag_resource(resourceArn=index_arn, tags={"later": "yes"})
+    assert s3v.get_vectors(vectorBucketName=name, indexName="tagged", keys=["k"])["vectors"][0]["key"] == "k"
+
+
+@pytest.mark.parametrize(
+    ("tags", "message"),
+    [
+        ({"aws:reserved": "x"}, "reserved"),
+        ({"bad#key": "x"}, "tag key"),
+        ({"k": "x" * 257}, "tag value"),
+        ({f"k{i}": "v" for i in range(51)}, "at most 50"),
+    ],
+)
+def test_bad_tags_are_refused(s3v, tags, message):
+    bucket = _bucket(s3v)
+    arn = s3v.get_vector_bucket(vectorBucketName=bucket)["vectorBucket"]["vectorBucketArn"]
+    with pytest.raises(ClientError) as e:
+        s3v.tag_resource(resourceArn=arn, tags=tags)
+    assert _code(e) == "ValidationException" and message in e.value.response["Error"]["Message"]
+
+
+def test_tagging_counts_existing_tags_against_the_limit(s3v):
+    name = f"bucket-{next(_n)}"
+    arn = s3v.create_vector_bucket(vectorBucketName=name, tags={f"k{i}": "v" for i in range(40)})["vectorBucketArn"]
+    with pytest.raises(ClientError, match="at most 50"):
+        s3v.tag_resource(resourceArn=arn, tags={f"n{i}": "v" for i in range(11)})
+    s3v.tag_resource(resourceArn=arn, tags={f"k{i}": "new" for i in range(10)})  # overwriting doesn't add
+    assert len(s3v.list_tags_for_resource(resourceArn=arn)["tags"]) == 40
+
+
+def test_tags_of_missing_resources_are_not_found(s3v):
+    with pytest.raises(ClientError) as e:
+        s3v.list_tags_for_resource(resourceArn="arn:aws:s3vectors:us-east-1:000000000000:bucket/no-such-bucket")
+    assert _code(e) == "NotFoundException"
+    bucket = _bucket(s3v)
+    with pytest.raises(ClientError) as e:
+        s3v.tag_resource(resourceArn=f"arn:aws:s3vectors:us-east-1:000000000000:bucket/{bucket}/index/nope", tags={"a": "b"})
+    assert _code(e) == "NotFoundException"
+    with pytest.raises(ClientError) as e:
+        s3v.list_tags_for_resource(resourceArn="not-an-arn")
+    assert _code(e) == "ValidationException"

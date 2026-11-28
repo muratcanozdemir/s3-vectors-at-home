@@ -8,7 +8,9 @@ for texts chosen to catch the likely mistakes: truncation at 128 instead of
 256 tokens (the repo's tokenizer.json default), pooling over padding, empty
 and whitespace-only input, non-ASCII text.
 
-Downloads the pinned ONNX model (~90 MB) on first run; cached afterwards.
+Every model in vectorstore.embedding.MODELS is checked against its own
+reference vectors. Downloads the pinned ONNX models on first run (~90 MB for
+the default, ~470 MB for the multilingual one); cached afterwards.
 """
 
 import itertools
@@ -18,9 +20,66 @@ import pathlib
 import numpy as np
 import pytest
 
-from vectorstore.embedding import MODEL_ID, MODEL_REVISION, OnnxEmbedder
+from vectorstore.embedding import (
+    DEFAULT_MODEL,
+    MODEL_ID,
+    MODEL_REVISION,
+    MODELS,
+    OnnxEmbedder,
+)
 
-REFERENCE = pathlib.Path(__file__).parent / "data" / "embedding_reference.npz"
+DATA = pathlib.Path(__file__).parent / "data"
+REFERENCE = DATA / "embedding_reference.npz"
+
+
+def _reference_for(name: str):
+    path = REFERENCE if name == DEFAULT_MODEL else DATA / f"embedding_reference_{name}.npz"
+    data = np.load(path)
+    return json.loads(str(data["texts"])), data["vectors"], json.loads(str(data["meta"]))
+
+
+@pytest.mark.parametrize("name", sorted(MODELS))
+def test_every_model_matches_its_sentence_transformers_vectors(name):
+    spec = MODELS[name]
+    texts, expected, meta = _reference_for(name)
+    assert (meta["model_id"], meta["model_revision"]) == (spec.model_id, spec.revision)
+    assert meta["max_seq_length"] == spec.max_seq_length
+    counts, window = meta["untruncated_token_counts"], spec.max_seq_length
+    # The texts must exercise truncation and long-but-fitting input, or the comparison proves little.
+    assert any(window // 2 < c <= window for c in counts) and any(c > window for c in counts)
+    embedder = OnnxEmbedder.from_hub(name)
+    assert embedder.name == name
+    got = embedder.encode(texts)
+    cosines = (got * expected).sum(axis=1)
+    worst = int(np.argmin(cosines))
+    assert cosines.min() > 0.99999, f"{name}: text {worst} ({texts[worst][:40]!r}) has cosine {cosines[worst]:.6f}"
+    np.testing.assert_allclose(got, expected, atol=1e-4)
+    # Chunks fit this model's window.
+    long_text = max(texts, key=len)
+    for start, end in embedder.chunk_spans(long_text):
+        assert len(embedder._splitter.encode(long_text[start:end], add_special_tokens=False).ids) <= window - 2
+
+
+def test_an_unknown_model_is_refused():
+    from vectorstore.embedding import model_spec
+
+    with pytest.raises(ValueError, match="unknown embedding model 'nope'"):
+        model_spec("nope")
+
+
+def test_a_model_that_isnt_downloaded_fails_clearly_offline(monkeypatch, tmp_path):
+    from vectorstore import embedding
+
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setattr(embedding, "hf_hub_download", _offline_download)
+    with pytest.raises(embedding.ModelUnavailableError, match="S3VAH_EXTRA_MODELS=paraphrase-multilingual"):
+        OnnxEmbedder.from_hub("paraphrase-multilingual-MiniLM-L12-v2")
+
+
+def _offline_download(*args, **kwargs):
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    raise LocalEntryNotFoundError("not in the cache")
 
 
 @pytest.fixture(scope="module")

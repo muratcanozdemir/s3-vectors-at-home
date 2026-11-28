@@ -123,6 +123,7 @@ s3v.delete_vector_bucket(vectorBucketName="help-center")
 | Area | Operations |
 |---|---|
 | Vector buckets | `CreateVectorBucket`, `GetVectorBucket`, `ListVectorBuckets`, `DeleteVectorBucket` |
+| Tags | `TagResource`, `UntagResource`, `ListTagsForResource`, and `tags` on `CreateVectorBucket` and `CreateIndex` |
 | Indexes | `CreateIndex`, `GetIndex`, `ListIndexes`, `DeleteIndex` |
 | Vectors | `PutVectors`, `GetVectors`, `ListVectors` (including parallel `segmentCount`/`segmentIndex` listing), `DeleteVectors`, `QueryVectors` |
 
@@ -139,6 +140,7 @@ s3v.delete_vector_bucket(vectorBucketName="help-center")
 | Dimension | 1–4,096 |
 | Per call | `PutVectors` 500 vectors; `GetVectors` 100 keys; `DeleteVectors` 500 keys; `ListVectors` 1,000 per page; `QueryVectors` `topK` up to 10,000 (returned 100 per page) |
 | Metadata per vector | 50 keys; 100 KB in total; 40 KB filterable; each filterable string up to 2 KB; up to 10 non-filterable keys per index |
+| Tags | 50 per bucket or index; keys 1–128 and values 0–256 characters of letters, digits, spaces and `_.:/=+-@`; no `aws:` keys |
 
 ### Behaviour where AWS's documentation leaves it open
 
@@ -156,7 +158,9 @@ These are answered with a clear `ValidationException`:
 
 - full-text and hybrid search (`queryTexts`, `textSearchConfigurations`);
 - KMS encryption;
-- bucket policies, tags, and index-mode or metadata-configuration updates.
+- bucket policies, and index-mode or metadata-configuration updates.
+
+Tags are stored and returned, and they're kept in [backups](operations.md#backups), but nothing else uses them. There's no tag-based access control or billing here.
 
 ## Errors
 

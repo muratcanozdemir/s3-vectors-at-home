@@ -29,14 +29,14 @@ Everything is set with environment variables. The same variables apply to the se
 | `S3VAH_REGION` | `us-east-1` | region shown in S3 Vectors ARNs |
 | `S3VAH_ACCOUNT_ID` | `000000000000` | account shown in S3 Vectors ARNs |
 
-## Embedding model
+## Embedding models
 
-The model is `sentence-transformers/all-MiniLM-L6-v2`, pinned to an exact revision and run on ONNX Runtime. Outside Docker it's downloaded from Hugging Face on first use and cached; the standard Hugging Face variables apply:
+The default model is `sentence-transformers/all-MiniLM-L6-v2`, and an index can be created with another one (see [Embedding models](text-api.md#embedding-models)). Each is pinned to an exact revision and run on ONNX Runtime. Outside Docker, a model is downloaded from Hugging Face the first time it's used, and cached. The standard Hugging Face variables apply:
 
 | Variable | |
 |---|---|
 | `HF_HOME` | cache directory (default `~/.cache/huggingface`) |
-| `HF_HUB_OFFLINE=1` | never download; use the cache. The Docker image sets this, and has the model built in. |
+| `HF_HUB_OFFLINE=1` | never download; use the cache. The Docker image sets this, and has the default model built in. Build it with `--build-arg S3VAH_EXTRA_MODELS="NAME ..."` to build in others. |
 
 ## Docker Compose
 
