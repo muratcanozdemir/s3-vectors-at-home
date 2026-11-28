@@ -94,9 +94,12 @@ def _route(method_name: str, from_request=None):
         try:
             result = await run_in_threadpool(getattr(get_service(), method_name), body)
         except S3VectorsError as e:
+            if e.status >= 500:  # the server's trouble (contention, say), not the caller's mistake
+                logger.warning("S3 Vectors operation failed",
+                               extra={"operation": method_name, "code": e.code, "error": e.message})
             return _error(e.code, e.message, e.status)
         except Exception:
-            logger.exception("S3 Vectors %s failed", method_name)
+            logger.exception("S3 Vectors operation failed", extra={"operation": method_name})
             return _error("InternalServerException", "internal error", 500)
         return JSONResponse(result)
 

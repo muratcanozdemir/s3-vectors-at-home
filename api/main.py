@@ -1,11 +1,15 @@
+import logging
+import os
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from api import s3vectors as _s3vectors
+from api.observability import ObservabilityMiddleware, record_route
+from vectorstore import logs, metrics
 from vectorstore.core import (
     DEFAULT_INDEX,
     MAX_BATCH_QUERIES,
@@ -19,17 +23,50 @@ from vectorstore.core import (
 )
 from vectorstore.embedding import DEFAULT_MODEL, MODELS, ModelUnavailableError
 
+# Before anything logs: one format for the app's lines and uvicorn's.
+logs.configure()
+logger = logging.getLogger("api")
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # Build the store (MinIO client + embedding model) and load the default
     # index at startup, so the first request doesn't pay seconds of model
     # loading, and a misconfigured MinIO fails the server at boot.
-    get_store().count_documents()
+    store = get_store()
+    store.count_documents()
+    metrics.set_build_info()
+    metrics.forget_dead_workers()
+    cache = store.cache_stats()
+    logger.info("server ready", extra={
+        "version": _version(),
+        "object_store": os.environ.get("MINIO_ENDPOINT"),
+        "cache_budget_bytes": cache["max_bytes"],
+        "s3vectors_api": _s3vectors.enabled(),
+        "metrics": "multiprocess" if metrics.multiprocess_mode() else "single-process",
+        "pid": os.getpid(),
+    })
     yield
 
 
-app = FastAPI(lifespan=lifespan)
+def _version() -> str:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("s3-vectors-at-home")
+    except PackageNotFoundError:
+        return "unknown"
+
+
+app = FastAPI(lifespan=lifespan, dependencies=[Depends(record_route)])
+app.add_middleware(ObservabilityMiddleware)
+
+
+@app.get("/metrics", include_in_schema=False)
+def prometheus_metrics():
+    """Prometheus metrics, in its text format (see docs/operations.md#metrics)."""
+    body, content_type = metrics.render()
+    return Response(body, media_type=content_type)
 
 
 @app.exception_handler(IndexWriteConflictError)
@@ -42,6 +79,7 @@ def index_write_conflict(_request: Request, exc: IndexWriteConflictError):
 @app.exception_handler(IndexCorruptError)
 def index_corrupt(_request: Request, exc: IndexCorruptError):
     # The stored data is broken: a server error, never the client's 400.
+    logger.error("index data is damaged", extra={"error": str(exc)})
     return JSONResponse(status_code=500, content={"detail": str(exc)})
 
 

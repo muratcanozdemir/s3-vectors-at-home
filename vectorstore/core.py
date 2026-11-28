@@ -20,6 +20,7 @@ import numpy as np
 from minio.error import S3Error
 
 from minio import Minio
+from vectorstore import metrics
 from vectorstore.embedding import (
     DEFAULT_CHUNK_OVERLAP,
     DEFAULT_MODEL,
@@ -526,6 +527,18 @@ class _IndexState:
     def search(
         self, q: np.ndarray, top_k: int, filter: dict | None, exact: bool = False
     ) -> list[tuple[float, dict, int]]:
+        """See `_search`; this times it, for /metrics."""
+        how = "approximate" if isinstance(self.vectors, HnswVectors) and not exact else "exact"
+        started = time.perf_counter()
+        try:
+            return self._search(q, top_k, filter, exact)
+        finally:
+            metrics.search_duration.labels(how).observe(time.perf_counter() - started)
+            metrics.searches.labels(how).inc()
+
+    def _search(
+        self, q: np.ndarray, top_k: int, filter: dict | None, exact: bool = False
+    ) -> list[tuple[float, dict, int]]:
         """[(squared L2 distance, doc, chunk)] of the top_k closest documents
         matching `filter`, closest first. A chunked document counts once, at
         its closest chunk: more vectors are asked for until top_k distinct
@@ -586,6 +599,8 @@ class IndexCache:
         if max_bytes is not None and max_bytes < 0:
             raise ValueError("the cache budget must not be negative")
         self.max_bytes = max_bytes
+        if max_bytes is not None:
+            metrics.cache_budget.set(max_bytes)
         self._lock = threading.Lock()
         # (id(store), name) -> (store, name, bytes), least recently used first.
         self._entries: OrderedDict[tuple[int, str], tuple[VectorStore, str, int]] = OrderedDict()
@@ -601,6 +616,8 @@ class IndexCache:
             store._cache[name] = cached
             self._entries[key] = (store, name, cached.state.nbytes)
             self._total += cached.state.nbytes
+            metrics.cache_bytes.inc(cached.state.nbytes)
+            metrics.cache_indexes.inc()
             if self.max_bytes is None:
                 return
             while self._total > self.max_bytes and len(self._entries) > 1:
@@ -610,7 +627,8 @@ class IndexCache:
                 if evicted is not None:
                     evicted.state.vectors.close()  # don't finish building a graph nobody will use
                 self.evictions += 1
-                logger.debug("dropped index %r from memory to stay within %s bytes", vname, self.max_bytes)
+                metrics.cache_evictions.inc()
+                logger.debug("index dropped from memory", extra={"index": vname, "budget_bytes": self.max_bytes})
 
     def drop(self, store: "VectorStore", name: str) -> None:
         with self._lock:
@@ -628,6 +646,8 @@ class IndexCache:
         old = self._entries.pop(key, None)
         if old is not None:
             self._total -= old[2]
+            metrics.cache_bytes.dec(old[2])
+            metrics.cache_indexes.dec()
 
     def stats(self) -> dict:
         """{"indexes", "bytes", "max_bytes", "evictions"} for this process."""
@@ -843,6 +863,10 @@ class VectorStore:
 
     # -- object store helpers -------------------------------------------
 
+    def _display(self, name: str) -> str:
+        """The index as logs name it: "papers", or "bucket/index" in an S3 Vectors bucket."""
+        return f"{self._prefix.rstrip('/').rpartition('/')[2]}/{name}" if self._prefix else name
+
     def _mkey(self, name: str) -> str:
         return self._prefix + manifest_key(name)
 
@@ -887,13 +911,15 @@ class VectorStore:
             headers["If-None-Match"] = "*"
         else:
             headers["If-Match"] = f'"{if_match}"'
-        try:
-            result = self._client._put_object(self._bucket, key, data, headers)
-        except S3Error as e:
-            # NoSuchKey: we expected a version to replace but the key is gone.
-            if e.code in _CONFLICT_CODES or (if_match is not None and e.code == "NoSuchKey"):
-                raise _WriteConflict(key) from e
-            raise
+        with metrics.object_store_request("put") as outcome:
+            try:
+                result = self._client._put_object(self._bucket, key, data, headers)
+            except S3Error as e:
+                # NoSuchKey: we expected a version to replace but the key is gone.
+                if e.code in _CONFLICT_CODES or (if_match is not None and e.code == "NoSuchKey"):
+                    outcome["result"] = "conflict"
+                    raise _WriteConflict(key) from e
+                raise
         return _normalize_etag(result.etag)
 
     def _verify_conditional_writes(self):
@@ -914,17 +940,19 @@ class VectorStore:
             self._delete_object(key)
 
     def _get_with_etag(self, key: str) -> tuple[bytes, str]:
-        try:
-            resp = self._client.get_object(self._bucket, key)
-        except S3Error as e:
-            if e.code == "NoSuchKey":
-                raise ObjectNotFoundError(key) from e
-            raise
-        try:
-            return resp.read(), _require_etag(resp.headers.get("ETag"), key)
-        finally:
-            resp.close()
-            resp.release_conn()
+        with metrics.object_store_request("get") as outcome:
+            try:
+                resp = self._client.get_object(self._bucket, key)
+            except S3Error as e:
+                if e.code == "NoSuchKey":
+                    outcome["result"] = "not_found"
+                    raise ObjectNotFoundError(key) from e
+                raise
+            try:
+                return resp.read(), _require_etag(resp.headers.get("ETag"), key)
+            finally:
+                resp.close()
+                resp.release_conn()
 
     def _get_bytes(self, key: str) -> bytes:
         return self._get_with_etag(key)[0]
@@ -936,19 +964,23 @@ class VectorStore:
             return None
 
     def _etag(self, key: str) -> str | None:
-        try:
-            return _require_etag(self._client.stat_object(self._bucket, key).etag, key)
-        except S3Error as e:
-            if e.code in ("NoSuchKey", "NoSuchObject"):
-                return None
-            raise
+        with metrics.object_store_request("head") as outcome:
+            try:
+                return _require_etag(self._client.stat_object(self._bucket, key).etag, key)
+            except S3Error as e:
+                if e.code in ("NoSuchKey", "NoSuchObject"):
+                    outcome["result"] = "not_found"
+                    return None
+                raise
 
     def _delete_object(self, key: str):
-        try:
-            self._client.remove_object(self._bucket, key)
-        except S3Error as e:
-            if e.code != "NoSuchKey":
-                raise
+        with metrics.object_store_request("delete") as outcome:
+            try:
+                self._client.remove_object(self._bucket, key)
+            except S3Error as e:
+                if e.code != "NoSuchKey":
+                    raise
+                outcome["result"] = "not_found"
 
     def _delete_quietly(self, keys):
         """Best-effort cleanup: a failure only leaves an orphan for a later sweep."""
@@ -967,11 +999,19 @@ class VectorStore:
             with self._embedders_lock:
                 embedder = self._embedders.get(model)
                 if embedder is None:
+                    started = time.perf_counter()
                     embedder = self._embedders[model] = self._embedder_factory(model)
+                    metrics.model_loads.labels(model).inc()
+                    logger.info("embedding model loaded",
+                                extra={"model": model, "seconds": round(time.perf_counter() - started, 3)})
         return embedder
 
     def _embed_many(self, texts: list[str], model: str = DEFAULT_MODEL) -> np.ndarray:
-        vecs = self._embedder(model).encode(texts, normalize_embeddings=True)
+        embedder = self._embedder(model)
+        started = time.perf_counter()
+        vecs = embedder.encode(texts, normalize_embeddings=True)
+        metrics.embed_duration.labels(model).observe(time.perf_counter() - started)
+        metrics.embedded_texts.labels(model).inc(len(texts))
         return np.asarray(vecs, dtype=np.float32).reshape(len(texts), -1)
 
     def _embed(self, text: str, model: str = DEFAULT_MODEL) -> np.ndarray:
@@ -1116,17 +1156,28 @@ class VectorStore:
             # A full merge dropped tombstones the cache may not have seen.
             and not any(e["full"] and e["first_seq"] <= cached.applied < e["last_seq"] for e in entries)
         ):
+            started = time.perf_counter()
             newer = self._fetch(manifest, [e for e in entries if e["last_seq"] > cached.applied])
+            metrics.index_loads.labels("incremental").inc()
+            metrics.index_load_duration.labels("incremental").observe(time.perf_counter() - started)
             latest = _latest(r for r in newer if r[0] > cached.applied)
             # Fetching can't fail past this point; drop the cache entry while
             # mutating so a failure can't leave a half-applied state cached.
             self._cache_drop(name)
             state = cached.state
         else:
+            started = time.perf_counter()
             with _gc_paused():
                 latest = {d: r for d, r in _latest(self._fetch(manifest, entries)).items() if r[2] is not None}
                 state = self._new_state(manifest)
                 state.apply(latest)
+            seconds = time.perf_counter() - started
+            metrics.index_loads.labels("full").inc()
+            metrics.index_load_duration.labels("full").observe(seconds)
+            (logger.info if entries else logger.debug)("index loaded", extra={
+                "index": self._display(name), "documents": len(state.docs), "vectors": state.vectors.ntotal,
+                "segments": len(entries), "seconds": round(seconds, 3),
+            })
             return _Cached(etag, manifest, state, applied)
         state.apply(latest)
         return _Cached(etag, manifest, state, applied)
@@ -1223,6 +1274,23 @@ class VectorStore:
     # -- writing --------------------------------------------------------------
 
     def _commit(self, name: str, records: list[tuple], needed) -> bool:
+        """`_append`, timed and counted for /metrics."""
+        started = time.perf_counter()
+        result = "error"
+        try:
+            committed = self._append(name, records, needed)
+            result = "committed" if committed else "noop"
+            return committed
+        except IndexWriteConflictError:
+            result = "gave_up"
+            logger.warning("index write gave up: it kept losing to concurrent writers",
+                           extra={"index": self._display(name), "seconds": round(time.perf_counter() - started, 3)})
+            raise
+        finally:
+            metrics.commits.labels(result).inc()
+            metrics.commit_duration.observe(time.perf_counter() - started)
+
+    def _append(self, name: str, records: list[tuple], needed) -> bool:
         """Append `records` (seq None) to index `name` as one segment, with CAS.
 
         `needed(state)` is called on the current state before each attempt:
@@ -1301,6 +1369,9 @@ class VectorStore:
                     new_etag = self._put_conditional(mkey, _encode_manifest(new), if_match=cached.etag)
                 except _WriteConflict:
                     conflicted = True
+                    metrics.write_conflicts.inc()
+                    logger.debug("index write lost to another writer; retrying",
+                                 extra={"index": self._display(name), "attempt": attempt + 1})
                     time.sleep(
                         random.uniform(0, min(INDEX_WRITE_BACKOFF_CAP_S, INDEX_WRITE_BACKOFF_BASE_S * 2 ** min(attempt, 30)))
                     )
@@ -1352,9 +1423,27 @@ class VectorStore:
 
     def _compact_safely(self, name: str, full: bool):
         try:
-            self._compact(name, full)
+            self._compact_timed(name, full)
         except Exception:
-            logger.warning("compaction of index %r failed; a later write will retry it", name, exc_info=True)
+            logger.warning("compaction failed; a later write will retry it", extra={"index": self._display(name)},
+                           exc_info=True)
+
+    def _compact_timed(self, name: str, full: bool) -> bool:
+        """`_compact`, timed and counted for /metrics, and logged."""
+        started = time.perf_counter()
+        try:
+            merged = self._compact(name, full)
+        except Exception:
+            metrics.compactions.labels("failed").inc()
+            raise
+        seconds = time.perf_counter() - started
+        metrics.compactions.labels("merged" if merged else "skipped").inc()
+        metrics.compaction_duration.observe(seconds)
+        if merged:
+            (logger.info if full else logger.debug)(
+                "segments merged", extra={"index": self._display(name), "full": full, "seconds": round(seconds, 3)}
+            )
+        return merged
 
     def wait_for_compaction(self, timeout: float | None = None) -> bool:
         """Block until no background merge is running. False on timeout."""
@@ -1577,7 +1666,7 @@ class VectorStore:
         self._check_name(index)
         with self._lock:
             self._ensure(index)
-        self._compact(index, full=True)
+        self._compact_timed(index, full=True)
         return self.index_stats(index)
 
     def index_stats(self, index: str = DEFAULT_INDEX) -> dict:

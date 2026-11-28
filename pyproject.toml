@@ -17,6 +17,7 @@ dependencies = [
     "onnxruntime>=1.18",
     "tokenizers>=0.19",
     "huggingface-hub>=0.23",
+    "prometheus-client>=0.20",
 ]
 
 [build-system]

@@ -144,6 +144,71 @@ curl -sf -X DELETE localhost:8000/indexes/backup-demo
 
 A bucket copy, for example with `mc mirror`, also works if writes are paused, or if it copies manifests last: a manifest copied before its newest segments points at objects the copy doesn't have.
 
+## Metrics
+
+`GET /metrics` serves [Prometheus](https://prometheus.io/) metrics. Point a scrape job at it:
+
+```bash
+curl -sf localhost:8000/metrics | grep -q '^s3vah_http_requests_total'
+```
+
+<!-- docs-test: skip -->
+```yaml
+scrape_configs:
+  - job_name: s3-vectors-at-home
+    static_configs:
+      - targets: ["localhost:8000"]
+```
+
+| Metric | Labels | What it tells you |
+|---|---|---|
+| `s3vah_http_requests_total`, `s3vah_http_request_duration_seconds` | `method`, `route`, `status` | Traffic, errors and latency per route. `route` is the template, such as `/indexes/{index}/search`. Unmatched paths share one value, `<unmatched>`. |
+| `s3vah_http_requests_in_progress` | | Requests being answered now. |
+| `s3vah_embedding_seconds`, `s3vah_embedded_texts_total` | `model` | Embedding time per batch, and texts embedded. This is usually most of a search's or upload's time. |
+| `s3vah_searches_total`, `s3vah_search_seconds` | `search` (`exact`, `approximate`) | Search time, not counting embedding the query. |
+| `s3vah_index_commits_total` | `result` (`committed`, `noop`, `gave_up`, `error`) | Writes. `gave_up` is a write that lost to concurrent writers for 30 s: a 503. |
+| `s3vah_index_commit_seconds` | | Time per write, including retries. |
+| `s3vah_index_write_conflicts_total` | | Manifest updates retried after losing to another writer. A steady rate means contention on the same index. |
+| `s3vah_index_loads_total`, `s3vah_index_load_seconds` | `kind` (`full`, `incremental`) | Indexes read from the object store. Many `full` loads with evictions mean the cache is too small. |
+| `s3vah_index_cache_bytes`, `s3vah_index_cache_indexes`, `s3vah_index_cache_budget_bytes`, `s3vah_index_cache_evictions_total` | | Memory held by loaded indexes, against the [budget](#memory). |
+| `s3vah_compactions_total`, `s3vah_compaction_seconds` | `result` (`merged`, `skipped`, `failed`) | Segment merges. |
+| `s3vah_graph_builds_total`, `s3vah_graph_build_seconds` | `result` (`built`, `failed`) | HNSW graph builds for [approximate indexes](#approximate-search). |
+| `s3vah_object_store_requests_total`, `s3vah_object_store_request_seconds` | `operation` (`get`, `put`, `head`, `delete`), `result` (`ok`, `not_found`, `conflict`, `error`) | Requests to MinIO, and how they ended. |
+| `s3vah_model_loads_total` | `model` | Embedding models loaded into memory. |
+| `s3vah_build_info` | `version` | Always 1; which release is running. |
+
+- **Labels never include index names, document ids or raw paths,** so the number of series doesn't grow with your data. `GET /status` reports per-index counts.
+- **Several workers:** with `WEB_CONCURRENCY` > 1, each worker counts separately. Set `PROMETHEUS_MULTIPROC_DIR` to an empty directory that every worker can write, and each scrape reports the sum over all of them. The Docker image sets it. `python -m api.serve`, which the image runs, empties it at every start. If you start `uvicorn` directly, empty it yourself first.
+- **Alerts worth having:**
+  - a rising rate of 5xx `s3vah_http_requests_total`;
+  - any `s3vah_index_commits_total{result="gave_up"}`;
+  - `s3vah_compactions_total{result="failed"}` or `s3vah_graph_builds_total{result="failed"}`;
+  - `s3vah_object_store_requests_total{result="error"}`;
+  - a steady `rate(s3vah_index_cache_evictions_total[5m])`.
+
+## Logs
+
+The server logs to stderr, one line per event. `S3VAH_LOG_FORMAT=json` writes one JSON object a line, for log collectors. The default, `text`, is for reading:
+
+<!-- docs-test: skip -->
+```text
+2026-11-28T21:01:47.778Z INFO    vectorstore.core: index loaded request_id=99e8f84096b84065 index=papers documents=3 vectors=5 segments=2 seconds=0.012
+2026-11-28T21:01:47.779Z INFO    api.access: request request_id=99e8f84096b84065 method=POST route=/indexes/{index}/search path=/indexes/papers/search status=200 duration_ms=12.0 client=10.0.0.7
+```
+
+- **Request ids:** every request gets one, from the client's `X-Request-ID` header or made up. It's returned in the response's `X-Request-ID` header and is on every line logged while answering, so a client's error report leads straight to the server's lines.
+- **Access log:** `api.access` logs one line per request, with route, status, duration and client. It replaces uvicorn's own access log. Health checks and scrapes of `/status` and `/metrics` are logged at `DEBUG`.
+- **Uniform output:** uvicorn's lines use the same format and level. With `python -m api.serve`, as in the Docker image, that includes the lines uvicorn's parent process writes before any worker starts.
+
+| Level | Logged |
+|---|---|
+| `ERROR` | Unhandled errors, with the traceback and request id (answered with a 500); damaged index data. |
+| `WARNING` | Writes that gave up on concurrent writers (503); failed compactions, graph builds and cleanups (retried later); S3 Vectors 5xx errors. |
+| `INFO` | Server ready, with its settings; each request; indexes and embedding models loaded, with sizes and seconds; full compactions; HNSW graphs built. |
+| `DEBUG` | Health checks; write retries after conflicts; indexes dropped from memory; partial merges; empty indexes loaded. |
+
+`S3VAH_LOG_LEVEL` sets the level. The CLI logs `WARNING` and above to stderr, so its stdout stays the command's output.
+
 ## Upgrading
 
 Each index is migrated the first time it's used:

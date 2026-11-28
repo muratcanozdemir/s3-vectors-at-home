@@ -20,9 +20,12 @@ import itertools
 import logging
 import os
 import threading
+import time
 
 import faiss
 import numpy as np
+
+from vectorstore import metrics
 
 logger = logging.getLogger(__name__)
 
@@ -293,10 +296,19 @@ class HnswVectors:
             self._building = False
 
     def _build_graph(self, vectors: np.ndarray):
-        graph = faiss.IndexHNSWFlat(self.dim, self.m)
-        graph.hnsw.efConstruction = self.ef_construction
-        graph.hnsw.efSearch = self.ef_search
-        self._with_threads(self._build_threads, graph.add, vectors)
+        started = time.perf_counter()
+        try:
+            graph = faiss.IndexHNSWFlat(self.dim, self.m)
+            graph.hnsw.efConstruction = self.ef_construction
+            graph.hnsw.efSearch = self.ef_search
+            self._with_threads(self._build_threads, graph.add, vectors)
+        except Exception:
+            metrics.graph_builds.labels("failed").inc()
+            raise
+        seconds = time.perf_counter() - started
+        metrics.graph_builds.labels("built").inc()
+        metrics.graph_build_duration.observe(seconds)
+        logger.info("HNSW graph built", extra={"vectors": len(vectors), "seconds": round(seconds, 3)})
         return graph
 
     @staticmethod

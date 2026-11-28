@@ -56,7 +56,7 @@ Also available: `pip install s3-vectors-at-home`, which installs the server and 
 | [S3 Vectors API](docs/s3-vectors.md) | boto3 examples, limits, differences from AWS |
 | [CLI](docs/cli.md) | `s3-vectors-cli` commands and exit codes |
 | [Configuration](docs/configuration.md) | environment variables |
-| [Operations](docs/operations.md) | deploying, storage, concurrency, performance, backups, upgrading |
+| [Operations](docs/operations.md) | deploying, storage, concurrency, performance, metrics and logs, backups, upgrading |
 | [Development](docs/development.md) | tests, docs examples, releasing |
 
 Every example in the docs (and the `curl` quick start above) runs in CI against the real stack. The boto3 snippet is a short version of the tested one in [S3 Vectors API](docs/s3-vectors.md).
