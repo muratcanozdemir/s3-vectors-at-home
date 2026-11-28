@@ -28,6 +28,9 @@ Everything is set with environment variables. The same variables apply to the se
 | `S3VAH_GRAPH_BUILD` | `background` | `off`: never build graphs, so approximate indexes are searched exactly. The CLI defaults to `off`, since a run ends before a graph would be ready. |
 | `S3VAH_REGION` | `us-east-1` | region shown in S3 Vectors ARNs |
 | `S3VAH_ACCOUNT_ID` | `000000000000` | account shown in S3 Vectors ARNs |
+| `S3VAH_LOG_FORMAT` | `text` | `json`: one JSON object a line, for log collectors. Applies to uvicorn's lines too. See [Logs](operations.md#logs). |
+| `S3VAH_LOG_LEVEL` | `INFO` (CLI: `WARNING`) | `DEBUG`, `INFO`, `WARNING` or `ERROR` |
+| `PROMETHEUS_MULTIPROC_DIR` | unset (Docker image: `/tmp/s3vah-metrics`) | an empty directory where workers share their [metrics](operations.md#metrics). Needed when `WEB_CONCURRENCY` > 1. |
 
 ## Embedding models
 

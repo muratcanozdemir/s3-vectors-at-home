@@ -5,7 +5,7 @@ import sys
 
 from minio.error import S3Error
 
-from vectorstore import backup
+from vectorstore import backup, logs
 from vectorstore.backup import BackupError
 from vectorstore.core import (
     BUCKET,
@@ -157,6 +157,13 @@ def main():
     # A CLI run is over in seconds: building an approximate index's graph
     # would only make it wait at exit. Its searches are exact instead.
     os.environ.setdefault("S3VAH_GRAPH_BUILD", "off")
+    # Warnings and errors only, on stderr (S3VAH_LOG_LEVEL=INFO shows more):
+    # stdout is the command's output.
+    try:
+        logs.configure(default_level="WARNING")
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(2)
     ap = argparse.ArgumentParser(description="S3 Vectors at Home CLI")
     # Every document command takes --index, after the subcommand name.
     index_opt = argparse.ArgumentParser(add_help=False)

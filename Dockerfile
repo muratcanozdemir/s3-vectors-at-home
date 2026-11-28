@@ -4,7 +4,8 @@
 # Base images are pinned by digest (Dependabot proposes bumps). The
 # embedding model is downloaded at build time at the revision pinned in
 # vectorstore/embedding.py, so the container never needs Hugging Face at
-# runtime (HF_HUB_OFFLINE=1).
+# runtime (HF_HUB_OFFLINE=1). ONNX Runtime's telemetry is off
+# (ORT_DISABLE_TELEMETRY=1): it also printed a warning at every start.
 
 FROM ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f AS uv
 
@@ -43,6 +44,7 @@ COPY --from=build /app /app
 ENV PATH=/app/.venv/bin:$PATH \
     HF_HOME=/app/hf \
     HF_HUB_OFFLINE=1 \
+    ORT_DISABLE_TELEMETRY=1 \
     PYTHONUNBUFFERED=1
 USER app
 WORKDIR /app
@@ -51,5 +53,8 @@ EXPOSE 8000
 HEALTHCHECK --interval=10s --timeout=5s --start-period=20s --retries=3 \
     CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/status', timeout=4)"]
 # More workers: set WEB_CONCURRENCY (read by uvicorn) and S3VAH_EMBED_THREADS
-# to about cores / workers.
-CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# to about cores / workers. Workers share their metrics through files in
+# PROMETHEUS_MULTIPROC_DIR, which api.serve empties at every start (see
+# docs/operations.md#metrics); it runs uvicorn with one log format throughout.
+ENV PROMETHEUS_MULTIPROC_DIR=/tmp/s3vah-metrics
+CMD ["python", "-m", "api.serve"]
