@@ -5,7 +5,7 @@ import sys
 
 from minio.error import S3Error
 
-from vectorstore import backup, logs
+from vectorstore import backup, evaluate, logs
 from vectorstore.backup import BackupError
 from vectorstore.core import (
     BUCKET,
@@ -71,6 +71,25 @@ def cmd_search(args):
             print(f"{r['score']:.4f}  {r['doc_id']}")
     else:
         print("Matches:", store.search(args.query, args.top_k, **how))
+
+
+def cmd_eval(args):
+    with open(args.file, encoding="utf-8") as f:
+        judgments = evaluate.load_judgments(f)
+    store = get_store()
+    rows = [evaluate.evaluate(store, judgments, index, top_k=args.top_k, mode=mode, rerank=rerank, exact=args.exact)
+            for index in args.index or [DEFAULT_INDEX] for mode in args.mode or ["vector"]
+            for rerank in ([False, True] if args.rerank else [False])]
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return
+    k = args.top_k
+    width = max(len("index"), *(len(r["index"]) for r in rows))
+    print(f"{len(judgments)} queries, k={k}")
+    print(f"{'index':<{width}}  {'mode':<8}{'rerank':<8}{f'recall@{k}':>10}{f'mrr@{k}':>9}{f'ndcg@{k}':>9}{'ms/query':>10}")
+    for r in rows:
+        print(f"{r['index']:<{width}}  {r['mode']:<8}{'yes' if r['rerank'] else 'no':<8}{r['recall']:>10.3f}"
+              f"{r['mrr']:>9.3f}{r['ndcg']:>9.3f}{r['ms_per_query']:>10.1f}")
 
 
 def cmd_facets(args):
@@ -272,6 +291,19 @@ def build_parser() -> argparse.ArgumentParser:
     fc.add_argument("--filter", help="count only the documents matching this filter (JSON)")
     fc.add_argument("--limit", type=int, default=10, help="values per field (default 10)")
     fc.set_defaults(func=cmd_facets)
+
+    ev = subp.add_parser("eval", help="Measure search quality (recall, MRR, nDCG) against known relevant documents")
+    ev.add_argument("--file", required=True,
+                    help='JSON Lines, one {"query": ..., "relevant": [doc_id, ...] or {doc_id: grade}} per line')
+    ev.add_argument("--index", action="append", metavar="NAME",
+                    help=f"index (or alias) to evaluate; repeat to compare indexes (default: {DEFAULT_INDEX})")
+    ev.add_argument("--mode", action="append", choices=["vector", "keyword", "hybrid"],
+                    help="search mode; repeat to compare modes (default: vector)")
+    ev.add_argument("--rerank", action="store_true", help="Also run every configuration re-ranked, to compare")
+    ev.add_argument("--exact", action="store_true", help="On an approximate index, compare against every vector")
+    ev.add_argument("--top-k", type=int, default=10, help="results per query, the k of the measures (default 10)")
+    ev.add_argument("--json", action="store_true", help="Print the results as JSON")
+    ev.set_defaults(func=cmd_eval)
 
     g = subp.add_parser("get", parents=[index_opt], help="Get a document by id")
     g.add_argument("--doc-id", required=True)

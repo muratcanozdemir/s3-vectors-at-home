@@ -1,5 +1,7 @@
-"""Search by example (`like`), grouping (`group_by`) and diversifying (MMR)
-(fake store, no MinIO)."""
+"""Search by example (`like`), grouping (`group_by`), diversifying (MMR) and
+the `eval` command (fake store, no MinIO)."""
+
+import json
 
 import numpy as np
 import pytest
@@ -8,7 +10,7 @@ from fastapi.testclient import TestClient
 import api.main
 from s3_vectors_at_home import cli
 from tests.fakes import FakeEmbedder, FakeMinioClient
-from vectorstore import core
+from vectorstore import core, evaluate
 from vectorstore.core import VectorStore
 
 
@@ -255,3 +257,82 @@ def test_like_group_by_and_diversify_in_the_cli(pets, chunks, monkeypatch, capsy
         cli.main()
     assert e.value.code == 1 and "give a query, or like" in capsys.readouterr().err
 
+
+# -- eval ------------------------------------------------------------------------------------
+
+
+def test_the_measures():
+    relevant = {"a": 1, "b": 1}
+    assert evaluate.score(["a", "x", "b"], relevant, 3) == {
+        "recall": 1.0, "mrr": 1.0, "ndcg": pytest.approx((1 + 1 / 2) / (1 + 1 / np.log2(3)))}
+    assert evaluate.score(["x", "a"], relevant, 2) == {
+        "recall": 0.5, "mrr": 0.5, "ndcg": pytest.approx((1 / np.log2(3)) / (1 + 1 / np.log2(3)))}
+    assert evaluate.score(["x", "y", "a"], relevant, 2) == {"recall": 0.0, "mrr": 0.0, "ndcg": 0.0}
+    graded = {"best": 3, "ok": 1}
+    assert evaluate.ndcg(["best", "ok"], graded, 2) == 1.0
+    assert evaluate.ndcg(["ok", "best"], graded, 2) == pytest.approx((1 + 7 / np.log2(3)) / (7 + 1 / np.log2(3)))
+
+
+def test_load_judgments():
+    lines = ['{"query": "q1", "relevant": ["a", "b"]}', "", '{"query": "q2", "relevant": {"a": 2}, "filter": {"x": 1}}']
+    assert evaluate.load_judgments(lines) == [
+        {"query": "q1", "relevant": {"a": 1, "b": 1}, "filter": None},
+        {"query": "q2", "relevant": {"a": 2}, "filter": {"x": 1}},
+    ]
+    for bad, why in [("{", "line 1: not valid JSON"), ('{"relevant": ["a"]}', "query"),
+                     ('{"query": "q", "relevant": []}', "relevant"), ('{"query": "q", "relevant": {"a": 0}}', "above 0"),
+                     ('{"query": "q", "relevant": {"a": true}}', "relevant"), ("", "no judgments")]:
+        with pytest.raises(ValueError, match=why):
+            evaluate.load_judgments([bad])
+
+
+def test_evaluate_runs_every_query(pets, monkeypatch):
+    monkeypatch.setattr(evaluate, "MAX_BATCH_QUERIES", 2)  # batches of 2: 3 queries in 2 calls
+    judgments = evaluate.load_judgments([json.dumps({"query": q, "relevant": rel}) for q, rel in
+                                         [("cat", ["cat", "kitten"]), ("rocket", ["orbit"]), ("lion", ["nope"])]])
+    got = evaluate.evaluate(pets, judgments, "default", top_k=2)
+    assert got["queries"] == 3 and got["mode"] == "vector" and got["rerank"] is False
+    assert got["recall"] == pytest.approx((1 + 1 + 0) / 3)
+    assert got["mrr"] == pytest.approx((1 + 0.5 + 0) / 3)
+    assert got["ms_per_query"] > 0
+
+
+def test_eval_in_the_cli_compares_configurations(pets, monkeypatch, capsys, tmp_path):
+    pets.create_index("other")
+    pets.add_documents([("cat", "rocket")], index="other")
+    path = tmp_path / "judgments.jsonl"
+    path.write_text('{"query": "cat", "relevant": ["cat"]}\n{"query": "kitten", "relevant": {"kitten": 2}}\n')
+    out = _run(monkeypatch, capsys, pets, "eval", "--file", str(path), "--index", "default", "--index", "other",
+               "--mode", "vector", "--mode", "keyword", "--top-k", "1")
+    lines = out.splitlines()
+    assert lines[0] == "2 queries, k=1"
+    assert lines[1].split() == ["index", "mode", "rerank", "recall@1", "mrr@1", "ndcg@1", "ms/query"]
+    assert [line.split()[:6] for line in lines[2:]] == [
+        ["default", "vector", "no", "1.000", "1.000", "1.000"],
+        ["default", "keyword", "no", "1.000", "1.000", "1.000"],
+        ["other", "vector", "no", "0.500", "0.500", "0.500"],
+        ["other", "keyword", "no", "0.000", "0.000", "0.000"],
+    ]
+    rows = json.loads(_run(monkeypatch, capsys, pets, "eval", "--file", str(path), "--json"))
+    assert [(r["index"], r["mode"], r["recall"]) for r in rows] == [("default", "vector", 1.0)]
+
+
+def test_eval_with_rerank_adds_a_re_ranked_row(pets, monkeypatch, capsys, tmp_path):
+    from tests.test_rerank import FakeReranker
+
+    ref = [pets]
+    pets._reranker_factory = lambda name: FakeReranker(ref)
+    path = tmp_path / "j.jsonl"
+    path.write_text('{"query": "cat", "relevant": ["cat"]}\n')
+    rows = json.loads(_run(monkeypatch, capsys, pets, "eval", "--file", str(path), "--rerank", "--json"))
+    assert [r["rerank"] for r in rows] == [False, True] and rows[1]["recall"] == 1.0
+
+
+def test_eval_reports_a_bad_file(pets, monkeypatch, capsys, tmp_path):
+    path = tmp_path / "j.jsonl"
+    path.write_text('{"query": "cat"}\n')
+    monkeypatch.setattr(cli, "get_store", lambda: pets)
+    monkeypatch.setattr("sys.argv", ["s3-vectors-cli", "eval", "--file", str(path)])
+    with pytest.raises(SystemExit) as e:
+        cli.main()
+    assert e.value.code == 1 and "line 1" in capsys.readouterr().err
