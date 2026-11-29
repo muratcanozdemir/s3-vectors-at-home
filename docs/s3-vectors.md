@@ -204,7 +204,8 @@ s3v.delete_vector_bucket(vectorBucketName="notes")
 | Vector keys | 1–1,024 characters |
 | Dimension | 1–4,096 |
 | Per call | `PutVectors` 500 vectors; `GetVectors` 100 keys; `DeleteVectors` 500 keys; `ListVectors` 1,000 per page; `QueryVectors` `topK` up to 10,000 (returned 100 per page) |
-| Metadata per vector | 50 keys; 100 KB in total; 40 KB filterable; each filterable string up to 2 KB; up to 10 non-filterable keys per index |
+| Metadata per vector | 50 keys of up to 63 characters; 100 KB in total; 40 KB filterable; each filterable string up to 2 KB; up to 10 non-filterable keys per index |
+| Full-text search | up to 10 text search configurations per index; `queryTexts` up to 10, each up to 1,024 characters |
 | Tags | 50 per bucket or index; keys 1–128 and values 0–256 characters of letters, digits, spaces and `_.:/=+-@`; no `aws:` keys |
 
 ### Behaviour where AWS's documentation leaves it open
@@ -246,8 +247,8 @@ except ClientError as e:
 | Code | Status | When |
 |---|---|---|
 | `ValidationException` | 400 | bad input, a limit exceeded, or an unsupported feature |
-| `NotFoundException` | 404 | an unknown vector bucket or index |
-| `ConflictException` | 409 | the bucket or index already exists, or a bucket still has indexes |
+| `NotFoundException` | 404 | an unknown vector bucket or index, or deleting a text search configuration that doesn't exist |
+| `ConflictException` | 409 | the bucket or index already exists, a bucket still has indexes, or a text search configuration added for a key that has one |
 | `ServiceUnavailableException` | 503 | a write lost to concurrent writers for 30 seconds; the SDK retries it |
 | `InternalServerException` | 500 | the stored data is unreadable |
 

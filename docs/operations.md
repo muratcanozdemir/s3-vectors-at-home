@@ -2,10 +2,10 @@
 
 ## Deploying
 
-- **One container per API process group.** The image runs uvicorn with `WEB_CONCURRENCY` workers. For more throughput, add workers or replicas; they all share one MinIO bucket safely (see [below](#many-processes-one-bucket)).
+- **One container per API process group.** The image runs `python -m api.serve`, which starts uvicorn with `WEB_CONCURRENCY` workers, on `HOST`:`PORT` (default `0.0.0.0:8000`). For more throughput, add workers or replicas; they all share one MinIO bucket safely (see [below](#many-processes-one-bucket)).
 - **Health:** `GET /status` answers once the model and the default index are loaded. The image's `HEALTHCHECK` uses it, and so should your orchestrator's readiness probe.
 - **Startup is fail-fast.** The server exits if MinIO is unreachable or doesn't enforce conditional writes. `compose.yaml` restarts it until MinIO is up.
-- **Image tags:** `ghcr.io/muratcanozdemir/s3-vectors-at-home:<version>` (e.g. `0.1.0`), `:<major.minor>` (e.g. `0.1`, which moves with patch releases), and `:latest`.
+- **Image tags:** `ghcr.io/muratcanozdemir/s3-vectors-at-home:<version>` (e.g. `0.3.0`), `:<major.minor>` (e.g. `0.3`, which moves with patch releases), and `:latest`. The published image has the default embedding model built in, but not the multilingual model or the reranker: build your own with `S3VAH_EXTRA_MODELS` for those (see [Configuration](configuration.md#embedding-models)).
 - **Security:** neither API authenticates, and the S3 Vectors API doesn't check request signatures. Keep the server on a trusted network, or put an authenticating proxy in front of it.
 
 ## Requirements
@@ -24,6 +24,7 @@ vectors/                                   # the MinIO bucket
 ├── indexes/<name>.manifest.json           # which segments make up the index; the only object rewritten
 ├── segments/<name>/<incarnation>/<id>.seg # text, metadata and vectors (or delete markers) of one write
 ├── graphs/<name>/<incarnation>.hnsw       # an approximate index's saved graph (rebuilt if missing)
+├── aliases.json                           # the text API's aliases, rewritten when one changes
 └── s3vectors/
     ├── _buckets/<vector-bucket>.json      # S3 Vectors bucket registry
     └── <vector-bucket>/indexes/…, segments/…, graphs/…   # the same layout, per vector bucket
@@ -104,7 +105,7 @@ Measured on 100,000 clustered 384-dimension vectors, top 10:
 - **Saved graphs:** a newly built graph is saved to MinIO, as `graphs/INDEX/INCARNATION.hnsw` next to the index. It's saved again once a quarter more vectors have been added since. A worker that loads the index starts from the saved graph instead of building one, so approximate search is ready as soon as the index has loaded.
   - **Changes since the save:** the worker reuses a saved node only if it holds exactly that vector's current value. New and changed vectors are linked in on load, and deleted or replaced ones are skipped. A saved graph that is too far behind is ignored, and the worker builds a fresh one in the background: that happens when more than a quarter of the vectors are new or changed, and likewise when the graph is damaged or was built with other settings.
   - **Measured** on 100,000 clustered 384-dimension vectors, with 8 build threads. A restart without a saved graph loaded in 1.4 s and had its graph 3.6 s after starting. With one, approximate search was ready at 1.9 s, with no build and the same recall.
-  - **Storage:** a saved graph holds its vectors, so it's about the size of the index's vectors again: 155 MB in that test. `S3VAH_GRAPH_SAVE=off` turns saving off, and each worker then builds its own graph after a restart. Graphs aren't included in [backups](#backups): a restored index builds and saves a new one.
+  - **Storage:** a saved graph holds its vectors, so it's about the size of the index's vectors again: 155 MB in that test. `S3VAH_GRAPH_SAVE=off` turns saving off, and each worker then builds its own graph after a restart. [Backups](#backups) include graphs only with `--graphs`; without them, a restored index builds and saves a new one.
 - **Writes** go into the graph as they arrive: about 0.1 ms a vector on one thread, with bigger writes spread over the build threads. Bulk loading 100,000 vectors in batches of 5,000 took about 5 s, against 1.3 s for an exact index.
 - **Deletes** leave a gap in the graph that searches skip. Once more than a quarter of it is gaps, the index is compacted and the graph rebuilt in the background.
 - **Memory:** the graph adds about 400–500 bytes a vector (with the default `m` of 32). While a graph is being built, the index's vectors are held twice.
@@ -137,11 +138,14 @@ Measured on 100,000 clustered 384-dimension vectors, top 10, one thread:
 
 | | |
 |---|---|
-| Text API `top_k` | 1–1,000 |
+| Text API `top_k` | 1–1,000, and `offset` + `top_k` at most 1,000 |
+| Text API batch search | 100 queries |
 | Text API paging | `skip` ≥ 0, `limit` 0–1,000 |
-| Text API index names | 1–63 characters: `a-z`, `0-9` and `-` |
+| Text API facets | 1–20 fields, up to 1,000 values each |
+| Text API index and alias names | 1–63 characters: `a-z`, `0-9` and `-` |
 | `doc_id` | up to 512 characters, no `/` |
-| Text API metadata | 32 keys, 4 KB |
+| Text API metadata | 32 keys of up to 64 characters, 4 KB; lists of up to 64 values |
+| Filters | `$and`/`$or` nested up to 8 deep |
 
 The S3 Vectors limits are in [S3 Vectors API](s3-vectors.md#limits).
 
@@ -258,7 +262,7 @@ The server logs to stderr, one line per event. `S3VAH_LOG_FORMAT=json` writes on
 | Level | Logged |
 |---|---|
 | `ERROR` | Unhandled errors, with the traceback and request id (answered with a 500); damaged index data. |
-| `WARNING` | Writes that gave up on concurrent writers (503); failed compactions, graph builds, graph saves and cleanups (retried later); unusable saved graphs; S3 Vectors 5xx errors. |
+| `WARNING` | Writes that gave up on concurrent writers (503); failed compactions, graph builds, graph saves and cleanups (retried later); unusable saved graphs; remote embedding requests that failed, each retry included; S3 Vectors 5xx errors. |
 | `INFO` | Server ready, with its settings; each request; indexes and embedding models loaded, with sizes and seconds; full compactions; HNSW graphs built, saved, and loaded instead of built. |
 | `DEBUG` | Health checks; write retries after conflicts; indexes dropped from memory; partial merges; empty indexes loaded. |
 
@@ -274,3 +278,5 @@ Each index is migrated the first time it's used:
 The old objects are left in place, and nothing reads them again, so delete them once you're sure you won't roll back. Don't run old and new versions against the same bucket at the same time: the old code doesn't see writes made by the new.
 
 **Long documents (chunking).** Segments from earlier versions read unchanged, and documents in them keep their single vector until they are written again. Once a document longer than 256 tokens has been written, though, its index has segments that versions without chunking can't read: they report the index as unreadable. To roll back, delete or re-upload those documents with `S3VAH_CHUNK_OVERLAP=off` and compact first.
+
+**Rolling back from 0.3 to 0.2.** Versions before 0.3 don't know what 0.3 added: an index with a `precision` or a remote model, aliases, and expiries. Delete or reindex such indexes before rolling back, and delete aliases; documents with an expiry would no longer expire.
