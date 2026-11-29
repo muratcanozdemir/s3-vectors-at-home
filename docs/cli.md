@@ -77,7 +77,7 @@ Embedding model: all-MiniLM-L6-v2
 - **`indexes create NAME --approximate`** creates an index searched through an HNSW graph, with optional `--m`, `--ef-construction` and `--ef-search` (see [Text API](text-api.md#indexes)). `--precision float16` or `int8` holds its vectors compressed (see [Compressed vectors](operations.md#compressed-vectors)). `search --exact` compares against every vector, even on an approximate index. `search --mode keyword` matches by words (BM25), and `--mode hybrid` fuses that with the vector search (see [Text API](text-api.md#keyword-and-hybrid-search)). `status` shows whether an approximate index's graph is ready.
 - **`update-metadata --doc-id ID --metadata JSON [--merge]`** changes a document's metadata without embedding it again, and **`delete --filter JSON`** deletes every matching document; see [Text API](text-api.md#updating-metadata).
 - **`indexes create NAME --model MODEL`** picks the index's embedding model, and **`models`** lists them.
-- **`backup DIR`** and **`restore DIR`** (with `--index NAME`, `--replace`, `--dry-run`) copy indexes to a local directory and back; see [Operations](operations.md#backups).
+- **`backup DIR`** (with `--base EARLIER_DIR` for an incremental backup, `--graphs` to include saved graphs) and **`restore DIR`** (with `--index NAME`, `--replace`, `--dry-run`) copy indexes to a local directory and back; see [Operations](operations.md#backups).
 - **`search` without `--scores`** prints `Matches: [...]`. With `--passages` it prints each match's score, doc_id and `[start:end]` span, then the best-matching passage, indented.
 
 ## Aliases and reindexing
