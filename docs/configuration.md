@@ -24,6 +24,7 @@ Everything is set with environment variables. The same variables apply to the se
 | `S3VAH_CHUNK_OVERLAP` | `32` | tokens shared by consecutive chunks of a long text in the text API; `off` embeds only the first 256 tokens, as earlier versions did. See [Long documents](text-api.md#long-documents). |
 | `S3VAH_S3VECTORS_API` | `true` | `false` removes the [S3 Vectors API](s3-vectors.md) routes |
 | `S3VAH_S3VECTORS_SEARCH` | `exact` | how new S3 Vectors indexes are searched: `exact` or `approximate`. Existing indexes keep the mode they were created with. See [Operations](operations.md#approximate-search). |
+| `S3VAH_S3VECTORS_PRECISION` | `float32` | how new S3 Vectors indexes hold their vectors in memory: `float32`, `float16` or `int8`. See [Compressed vectors](operations.md#compressed-vectors). |
 | `S3VAH_GRAPH_BUILD_THREADS` | half the cores | threads one approximate index's graph build may use |
 | `S3VAH_GRAPH_SAVE` | `on` | `off`: don't save approximate indexes' graphs to MinIO, so every worker builds its own after a restart. See [Saved graphs](operations.md#approximate-search). |
 | `S3VAH_GRAPH_BUILD` | `background` | `off`: never build graphs, so approximate indexes are searched exactly. The CLI defaults to `off`, since a run ends before a graph would be ready. |

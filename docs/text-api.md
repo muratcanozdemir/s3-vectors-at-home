@@ -34,6 +34,15 @@ curl -sf localhost:8000/indexes/big-papers/status | jq -e '.search == "approxima
 curl -sf -X DELETE localhost:8000/indexes/big-papers
 ```
 
+**Precision.** An index can hold its vectors compressed in memory, with `"precision": "float16"`, half the memory and no measurable loss, or `"int8"`, a quarter of the memory for about 3 points of recall. It works with exact and approximate search, and is fixed when the index is created. See [Operations](operations.md#compressed-vectors) for the numbers.
+
+```bash
+curl -sf -X POST localhost:8000/indexes -H 'content-type: application/json' \
+  -d '{"name": "compact-papers", "precision": "float16"}'
+curl -sf localhost:8000/indexes/compact-papers/status | jq -e '.precision == "float16"'
+curl -sf -X DELETE localhost:8000/indexes/compact-papers
+```
+
 The tuning parameters are optional, and apply only to approximate indexes: `m`, the graph links per vector (4–128, default 32); `ef_construction`, the candidate list while building (8–1,024, default 64); and `ef_search`, the candidate list while searching (8–4,096, default 64). Raising them improves recall, at the cost of speed and memory. A search on an approximate index can pass `"exact": true` to compare against every vector, for example to measure recall.
 
 ## Adding documents

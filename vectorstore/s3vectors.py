@@ -334,9 +334,14 @@ class S3VectorsService:
         graph_build: str = "background",
     ):
         """`search` is how new indexes are searched, "exact" or
-        "approximate" (default: S3VAH_S3VECTORS_SEARCH, else exact); see
-        vectorstore.vectors. Indexes keep the mode they were created with."""
-        self.search = vector_search.search_config(search or os.environ.get("S3VAH_S3VECTORS_SEARCH", "").strip() or None)
+        "approximate" (default: S3VAH_S3VECTORS_SEARCH, else exact), and
+        S3VAH_S3VECTORS_PRECISION how they hold their vectors in memory
+        (float32, float16 or int8); see vectorstore.vectors. Indexes keep
+        the settings they were created with."""
+        self.search = vector_search.search_config(
+            search or os.environ.get("S3VAH_S3VECTORS_SEARCH", "").strip() or None,
+            precision=os.environ.get("S3VAH_S3VECTORS_PRECISION", "").strip() or None,
+        )
         self._graph_build = graph_build
         self.region = region or os.environ.get("S3VAH_REGION", "us-east-1")
         self.account_id = account_id or os.environ.get("S3VAH_ACCOUNT_ID", "000000000000")

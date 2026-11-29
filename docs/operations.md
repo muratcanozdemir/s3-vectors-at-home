@@ -35,7 +35,7 @@ vectors/                                   # the MinIO bucket
 
 ## Memory
 
-Every worker process keeps each index it has used in memory: vectors, text and metadata. Roughly, a document takes 4.4 bytes per dimension per vector, plus its text, plus ~200 bytes; a 384-dimension text index needs about 2.7 KB per short document, so 100,000 documents take ~270 MB, in every worker.
+Every worker process keeps each index it has used in memory: vectors, text and metadata. Roughly, a document takes 4.4 bytes per dimension per vector (2.2 with [`float16` precision](#compressed-vectors), 1.1 with `int8`), plus its text, plus ~200 bytes; a 384-dimension text index needs about 2.7 KB per short document, so 100,000 documents take ~270 MB, in every worker.
 
 - **The budget:** `S3VAH_CACHE_MB` caps what one process holds across all its indexes, text and S3 Vectors alike. When the total goes over, the indexes used least recently are dropped. The next request for a dropped index reloads it from MinIO (about 0.3 s for 50,000 documents), so set the budget above what your busy indexes need, and let it trim the ones used rarely.
 - **The index in use** is never dropped. An index bigger than the whole budget still works; it's just the only one kept.
@@ -108,6 +108,30 @@ Measured on 100,000 clustered 384-dimension vectors, top 10:
 - **Writes** go into the graph as they arrive: about 0.1 ms a vector on one thread, with bigger writes spread over the build threads. Bulk loading 100,000 vectors in batches of 5,000 took about 5 s, against 1.3 s for an exact index.
 - **Deletes** leave a gap in the graph that searches skip. Once more than a quarter of it is gaps, the index is compacted and the graph rebuilt in the background.
 - **Memory:** the graph adds about 400–500 bytes a vector (with the default `m` of 32). While a graph is being built, the index's vectors are held twice.
+
+## Compressed vectors
+
+An index created with a `precision` holds its vectors compressed in memory: `"float16"` in 2 bytes a dimension, `"int8"` in 1, instead of float32's 4. Searches compare the query with the compressed vectors, so results and distances are close to exact rather than exact.
+
+Measured on 100,000 clustered 384-dimension vectors, top 10, one thread:
+
+| Search | Precision | Recall | Time | Memory | Saved graph |
+|---|---|---|---|---|---|
+| exact | `float32` (default) | 100% | 7.8 ms | 156 MB | |
+| exact | `float16` | 100% | 4.7 ms | 80 MB | |
+| exact | `int8` | 97% | 5.4 ms | 48 MB | |
+| approximate | `float32` | 94% | 0.15 ms | 195 MB | 182 MB |
+| approximate | `float16` | 93% | 0.13 ms | 118 MB | 105 MB |
+| approximate | `int8` | 90% | 0.12 ms | 80 MB | 67 MB |
+
+(This data set is harder for graphs than the one in [Approximate search](#approximate-search); compare the rows with each other.)
+
+- **Which to pick:** `float16` is nearly free: half the memory, the same results, and faster to search. `int8` is for when memory is what limits you, at a few points of recall.
+- **Storage:** what's stored in MinIO is unchanged. Segments keep every vector as float32, so nothing is lost for good, and an index's precision can't degrade its data. Saved graphs are stored compressed, as the table shows.
+- **int8's ranges** are learnt from the vectors: an exact index holds float32 until it has 1,000 vectors, then compresses them all, and an approximate one compresses when it builds its graph. Later vectors outside the learnt ranges are clipped to them, so the ranges are widened by 20% to leave room.
+- **`"exact": true`** on a compressed index compares the query with every compressed vector: exhaustive, but not float32-exact.
+- **Metadata updates** (`PATCH /document`) on a compressed text index embed the document again, since the vector in memory isn't the stored one. On a float32 index they don't.
+- **S3 Vectors indexes** take their precision from `S3VAH_S3VECTORS_PRECISION` when created. `GetVectors` and `ListVectors` still return exactly the float32 values you sent, since those indexes keep a copy of each vector as given; compression saves the search copy, a little under half of their vector memory.
 
 ## Limits
 
