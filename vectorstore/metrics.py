@@ -58,6 +58,9 @@ embed_duration = Histogram(
     "s3vah_embedding_seconds", "Time to embed one batch of texts, by model.", ["model"], buckets=_BUCKETS
 )
 embedded_texts = Counter("s3vah_embedded_texts_total", "Texts (queries and chunks) embedded, by model.", ["model"])
+query_cache = Counter(
+    "s3vah_query_cache_total", "Search queries looked up in the query embedding cache, by result: hit or miss.", ["result"]
+)
 model_loads = Counter("s3vah_model_loads_total", "Embedding models loaded into memory, by model.", ["model"])
 searches = Counter(
     "s3vah_searches_total", "Searches run, by kind: exact or approximate vector search, full-text (text), or hybrid.", ["search"]

@@ -807,6 +807,59 @@ class _IndexState:
             k = min(k * 2, candidates)
 
 
+QUERY_CACHE_ENTRIES = 1024  # default S3VAH_QUERY_CACHE
+MAX_QUERY_CACHE_ENTRIES = 1_000_000
+
+
+class QueryCache:
+    """The embeddings of recent search queries, by (model, text), so a
+    query searched again (a retry, the next page, a dashboard refreshing)
+    isn't embedded again. Least recently used ones make room; `entries`
+    0 keeps none. About 1.5 KB an entry at 384 dimensions."""
+
+    def __init__(self, entries: int = QUERY_CACHE_ENTRIES):
+        self.entries = entries
+        self._vectors: OrderedDict[tuple[str, str], np.ndarray] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, model: str, text: str) -> np.ndarray | None:
+        with self._lock:
+            vec = self._vectors.get((model, text))
+            if vec is not None:
+                self._vectors.move_to_end((model, text))
+        metrics.query_cache.labels("hit" if vec is not None else "miss").inc()
+        return vec
+
+    def put(self, model: str, text: str, vec: np.ndarray) -> None:
+        if self.entries == 0:
+            return
+        vec = np.array(vec, dtype=np.float32)  # a copy, read-only: callers can't change it
+        vec.flags.writeable = False
+        with self._lock:
+            self._vectors[(model, text)] = vec
+            self._vectors.move_to_end((model, text))
+            while len(self._vectors) > self.entries:
+                self._vectors.popitem(last=False)
+
+    def __len__(self) -> int:
+        return len(self._vectors)
+
+
+def query_cache_from_env() -> int:
+    raw = os.environ.get("S3VAH_QUERY_CACHE", "").strip().lower()
+    if not raw:
+        return QUERY_CACHE_ENTRIES
+    if raw == "off":
+        return 0
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"S3VAH_QUERY_CACHE must be a number of queries or off, not {raw!r}") from None
+    if not 0 <= value <= MAX_QUERY_CACHE_ENTRIES:
+        raise ValueError(f"S3VAH_QUERY_CACHE must be from 0 to {MAX_QUERY_CACHE_ENTRIES:,}")
+    return value
+
+
 class IndexCache:
     """Which loaded indexes a process keeps in memory, under one byte budget.
 
@@ -1028,6 +1081,7 @@ class VectorStore:
         models: dict | None = None,
         default_model: str | None = None,
         graph_save: bool | None = None,
+        query_cache: int | None = None,
     ):
         """`prefix`, `default_index`, `index_name_re` and `raw_vectors` let one
         bucket hold several independent namespaces of indexes (the S3
@@ -1065,7 +1119,9 @@ class VectorStore:
         loads another model's the first time an index created with it is
         used (default: `load_embedder` of its spec). `reranker_factory(name)`
         loads a reranker the first time a search asks for it (default:
-        OnnxReranker.from_hub).
+        OnnxReranker.from_hub). `query_cache` is how many search queries'
+        embeddings to keep (default: S3VAH_QUERY_CACHE, else
+        QUERY_CACHE_ENTRIES; 0: none).
         """
         if compaction not in ("background", "inline", "off"):
             raise ValueError("compaction must be 'background', 'inline' or 'off'")
@@ -1088,6 +1144,7 @@ class VectorStore:
         self._reranker_factory = reranker_factory or OnnxReranker.from_hub
         self._rerankers: dict[str, object] = {}
         self._rerank_candidates = rerank_candidates_from_env()
+        self._query_cache = QueryCache(query_cache_from_env() if query_cache is None else query_cache)
         self._dims: dict[str, int] = {}
         self._bucket = bucket
         self._lock = threading.Lock()
@@ -1369,10 +1426,22 @@ class VectorStore:
                                                           "seconds": round(time.perf_counter() - started, 3)})
         return reranker
 
-    def _embed_many(self, texts: list[str], model: str | None = None, queries: bool = False) -> np.ndarray:
+    def _embed_many(self, texts: list[str], model: str | None = None, queries: bool = False,
+                    cached: bool = True) -> np.ndarray:
         """Embed `texts` with `model`: as search queries if `queries` (a
-        model may embed queries differently, with a prefix), else as documents."""
+        model may embed queries differently, with a prefix), else as
+        documents. Queries come from the query cache when it has them
+        (unless not `cached`); the others are embedded in one call."""
         model = model or self._default_model
+        if queries and cached and self._query_cache.entries and texts:
+            cache = self._query_cache
+            known = {t: cache.get(model, t) for t in dict.fromkeys(texts)}
+            missing = [t for t, v in known.items() if v is None]
+            if missing:
+                for t, vec in zip(missing, self._embed_many(missing, model, queries=True, cached=False)):
+                    cache.put(model, t, vec)
+                    known[t] = vec
+            return np.stack([known[t] for t in texts]).astype(np.float32)
         embedder = self._embedder(model)
         started = time.perf_counter()
         encode_queries = getattr(embedder, "encode_queries", None) if queries else None
