@@ -118,6 +118,45 @@ s3v.delete_index(vectorBucketName="help-center", indexName="faq")
 s3v.delete_vector_bucket(vectorBucketName="help-center")
 ```
 
+## Full-text and hybrid search
+
+Make metadata keys full-text searchable when creating the index, with `textSearchConfigurations`. Then `QueryVectors` takes `queryTexts`: on their own for a full-text search ranked by BM25, or with `queryVector` for a hybrid search ranked by Reciprocal Rank Fusion. `returnScores` adds each result's scores.
+
+```python
+import boto3
+
+s3v = boto3.client("s3vectors", endpoint_url="http://localhost:8000", region_name="us-east-1",
+                   aws_access_key_id="any", aws_secret_access_key="any")
+s3v.create_vector_bucket(vectorBucketName="manuals")
+s3v.create_index(vectorBucketName="manuals", indexName="pages", dataType="float32", dimension=3,
+                 distanceMetric="cosine", metadataConfiguration={
+                     "nonFilterableMetadataKeys": ["body"],
+                     "textSearchConfigurations": [{"metadataKey": "body", "language": "en"}]})
+s3v.put_vectors(vectorBucketName="manuals", indexName="pages", vectors=[
+    {"key": "p1", "data": {"float32": [1, 0, 0]}, "metadata": {"body": "Replace the HEPA filter every 6 months"}},
+    {"key": "p2", "data": {"float32": [0, 1, 0]}, "metadata": {"body": "Empty the dust bin after each use"}},
+])
+
+text_only = s3v.query_vectors(vectorBucketName="manuals", indexName="pages", topK=5, returnScores=True,
+                              queryTexts=[{"metadataKey": "body", "text": "hepa filter"}])["vectors"]
+assert [v["key"] for v in text_only] == ["p1"]
+assert text_only[0]["scores"]["bm25Scores"][0]["metadataKey"] == "body"
+
+hybrid = s3v.query_vectors(vectorBucketName="manuals", indexName="pages", topK=2, returnScores=True,
+                           queryVector={"float32": [0, 1, 0]},
+                           queryTexts=[{"metadataKey": "body", "text": "hepa filter"}])["vectors"]
+assert {v["key"] for v in hybrid} == {"p1", "p2"} and all("fused" in v["scores"] for v in hybrid)
+
+s3v.delete_index(vectorBucketName="manuals", indexName="pages")
+s3v.delete_vector_bucket(vectorBucketName="manuals")
+```
+
+- **Scores:** `bm25Scores` has a score for each searched key the result matched. A hybrid result also has `fused`, its RRF score, and `vectorDistance` if the vector search found it. `distance` is returned only for results the vector search found.
+- **Several keys:** `queryTexts` takes up to 10, each a different key. A full-text search ranks by the sum of their BM25 scores. A hybrid search fuses the vector ranking with that one.
+- **Languages:** every language is analysed the same way: words of letters and digits, compared without case, with Chinese, Japanese and Korean split into pairs of characters. `language` is kept and returned, but there's no per-language stemming. See [Keyword and hybrid search](text-api.md#keyword-and-hybrid-search) for the details and the cost.
+- **Status:** a key's word index is built on its first search, in moments, so `GetIndex` always reports `ACTIVE`.
+- **Values:** a key's text is its string value, or the strings of a list. Numbers and booleans aren't searchable.
+
 ## Supported operations
 
 | Area | Operations |
@@ -125,7 +164,7 @@ s3v.delete_vector_bucket(vectorBucketName="help-center")
 | Vector buckets | `CreateVectorBucket`, `GetVectorBucket`, `ListVectorBuckets`, `DeleteVectorBucket` |
 | Tags | `TagResource`, `UntagResource`, `ListTagsForResource`, and `tags` on `CreateVectorBucket` and `CreateIndex` |
 | Indexes | `CreateIndex`, `GetIndex`, `ListIndexes`, `DeleteIndex` |
-| Vectors | `PutVectors`, `GetVectors`, `ListVectors` (including parallel `segmentCount`/`segmentIndex` listing), `DeleteVectors`, `QueryVectors` |
+| Vectors | `PutVectors`, `GetVectors`, `ListVectors` (including parallel `segmentCount`/`segmentIndex` listing), `DeleteVectors`, `QueryVectors` (vector, full-text and hybrid) |
 
 - **Request and response shapes, limits and error codes** follow the service model.
 - **Addressing:** resources can be named or given by ARN. `S3VAH_REGION` and `S3VAH_ACCOUNT_ID` set the region and account in ARNs; the defaults are `us-east-1` and `000000000000`.
@@ -156,7 +195,6 @@ s3v.delete_vector_bucket(vectorBucketName="help-center")
 
 These are answered with a clear `ValidationException`:
 
-- full-text and hybrid search (`queryTexts`, `textSearchConfigurations`);
 - KMS encryption;
 - bucket policies, and index-mode or metadata-configuration updates.
 
