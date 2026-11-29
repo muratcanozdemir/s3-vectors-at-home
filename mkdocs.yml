@@ -8,6 +8,7 @@ nav:
       - Filters: filters.md
       - S3 Vectors API: s3-vectors.md
       - CLI: cli.md
+      - Index a bucket of files: index-a-bucket.md
   - Reference:
       - Configuration: configuration.md
       - Operations: operations.md

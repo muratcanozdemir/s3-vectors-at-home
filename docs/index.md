@@ -32,6 +32,7 @@ curl -sf -X DELETE localhost:8000/indexes/tour
 | filter on metadata | [Filters](filters.md) |
 | use boto3 / the AWS SDKs | [S3 Vectors API](s3-vectors.md) |
 | script it from a shell | [CLI](cli.md) |
+| search the files in a MinIO bucket | [Index a bucket of files](index-a-bucket.md) |
 | set environment variables | [Configuration](configuration.md) |
 | deploy, scale, back up, upgrade | [Operations](operations.md) |
 | run the tests, contribute, release | [Development](development.md) |
