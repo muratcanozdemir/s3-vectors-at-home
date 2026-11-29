@@ -143,6 +143,46 @@ curl -sf -X POST localhost:8000/indexes/papers/search -H 'content-type: applicat
 - **Filters, passages and batches** work the same in every mode. A keyword match's passage is the chunk with most of the query's words. A keyword search doesn't embed the query.
 - **Cost:** the first keyword or hybrid search of an index builds its word index, which takes about 2 s per 100,000 documents of 60 words. After that it's kept up to date as documents change, and costs about 2 MB of memory per 1,000 such documents. A search takes 2–25 ms on 100,000 documents, slower for very common words.
 
+## Re-ranking
+
+`"rerank": true` re-orders a search's best matches with a cross-encoder, [`ms-marco-MiniLM-L6-v2`](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2). An embedding compares the query and each document separately. The cross-encoder reads the query together with each match's passage and judges how well it answers it, which usually ranks better. It's much too slow to run over a whole index, so it re-orders the best 50 matches of the search, in any `mode`.
+
+```bash
+curl -sf -X POST localhost:8000/indexes/papers/search -H 'content-type: application/json' \
+  -d '{"query": "which paper introduced residual connections?", "top_k": 1, "rerank": true}' \
+  | jq -e '.matches == ["resnet"] and (.results[0].scores | has("rerank") and has("vector"))'
+```
+
+- **Scores:** `score` becomes the cross-encoder's relevance, from 0 to 1. `scores` also has the score the match was found with: `vector`, `keyword` or `fused`.
+- **Cost:** about 4 ms per candidate passage of 60 tokens on a laptop CPU, and 20 ms at 260. That's 0.2–1 s for 50 candidates, on top of the search. `S3VAH_RERANK_CANDIDATES` sets how many (1–1,000; default 50, or `top_k` if that's more). Batches re-rank each query that asks.
+- **Language:** the model is trained on English.
+- **The model** is downloaded on first use, about 90 MB. The Docker image doesn't include it: build with `--build-arg S3VAH_EXTRA_MODELS=ms-marco-MiniLM-L6-v2`. Without it, a re-ranked search is a 503 that says so. `GET /models` lists it under `rerankers`.
+
+## Aliases and reindexing
+
+An alias is a second name for an index. Every route that takes an index takes an alias, and works on the index it points to. Moving an alias to another index is atomic. Clients that use the alias go on working while you rebuild an index under a new model or new settings, then switch over at once.
+
+```bash
+curl -sf -X PUT localhost:8000/aliases/library -H 'content-type: application/json' -d '{"index": "papers"}'
+curl -sf -X POST localhost:8000/indexes/library/search -H 'content-type: application/json' \
+  -d '{"query": "neural networks for pictures", "top_k": 1}' | jq -e '.matches == ["resnet"]'
+
+# Copy papers into a new index, approximate this time, and move the alias once it's caught up.
+curl -sf -X POST localhost:8000/indexes/library/reindex -H 'content-type: application/json' \
+  -d '{"target": "papers-v2", "search": "approximate", "alias": "library"}' | jq -e '.documents == 4'
+curl -sf localhost:8000/aliases | jq -e '.aliases.library == "papers-v2"'
+
+curl -sf -X DELETE localhost:8000/aliases/library
+curl -sf -X DELETE localhost:8000/indexes/papers-v2
+```
+
+- **Reindexing** creates the target index and copies every document into it, text and metadata, embedding each again. Give it a `model`, a `search` (with `m`, `ef_construction` and `ef_search`) or a `precision`; anything left out is kept from the source.
+- **Writes during a reindex** aren't lost. After the copy, the documents added, changed or deleted since are copied again, until a pass finds nothing new. Only then does the alias move. If the source never stops changing (five passes), the request is a 503, and the alias stays where it was.
+- **Big indexes:** the request lasts as long as the copy, about the time a bulk upload of the whole index takes. The [CLI's `reindex`](cli.md#aliases-and-reindexing) shows progress as it goes.
+- **Other workers** see an alias move within a second.
+- **Names:** aliases and indexes share one set of names, so neither can take the other's. An alias points to an index, not to another alias. An index with aliases pointing to it can't be deleted until they're moved or deleted (409). `GET /indexes` lists the aliases too.
+- **Backups** keep the aliases. A restore puts back those whose index it restores.
+
 ## Long documents
 
 The model reads at most 256 tokens (roughly 150–200 words) at a time. A longer text is split into chunks that fit, each sharing 32 tokens with the one before and never cutting a word in half, and every chunk gets its own vector. The document is still one document: getting, listing, counting, replacing and deleting work on the whole of it.

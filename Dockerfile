@@ -33,10 +33,11 @@ COPY s3_vectors_at_home ./s3_vectors_at_home
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --no-editable --reinstall-package s3-vectors-at-home
 # The default embedding model is built in; S3VAH_EXTRA_MODELS (space- or
-# comma-separated names from vectorstore.embedding.MODELS) adds others, for
-# indexes created with them: the image runs offline, so it can't fetch them.
+# comma-separated names from vectorstore.embedding.MODELS, or rerankers from
+# vectorstore.rerank.RERANKERS) adds others, for indexes created with them
+# and searches re-ranked by them: the image runs offline, so it can't fetch them.
 ARG S3VAH_EXTRA_MODELS=""
-RUN /app/.venv/bin/python -c "import sys; from vectorstore.embedding import OnnxEmbedder; [OnnxEmbedder.from_hub(n) for n in ['all-MiniLM-L6-v2', *sys.argv[1].replace(',', ' ').split()]]" "$S3VAH_EXTRA_MODELS"
+RUN /app/.venv/bin/python -c "import sys; from vectorstore.embedding import OnnxEmbedder; from vectorstore.rerank import RERANKERS, OnnxReranker; [(OnnxReranker if n in RERANKERS else OnnxEmbedder).from_hub(n) for n in ['all-MiniLM-L6-v2', *sys.argv[1].replace(',', ' ').split()]]" "$S3VAH_EXTRA_MODELS"
 
 FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b
 RUN useradd --system --uid 10001 --no-create-home app

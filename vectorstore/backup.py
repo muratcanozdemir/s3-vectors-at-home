@@ -157,6 +157,14 @@ def backup(client, bucket: str, dest, log=print) -> dict:
                 indexes.append(entry)
                 log(f"{entry['name']}: {len(entry['segments'])} segment(s), {entry['bytes']:,} bytes")
 
+    # The text API's aliases. A restore puts back those whose index it restores.
+    aliases = {}
+    got = b.get(core.ALIASES_KEY)
+    if got is not None:
+        aliases = json.loads(got[0])["aliases"]
+        if aliases:
+            log(f"aliases: {', '.join(f'{a} -> {i}' for a, i in sorted(aliases.items()))}")
+
     legacy = _legacy_objects(b)
     if legacy:
         log(
@@ -169,6 +177,7 @@ def backup(client, bucket: str, dest, log=print) -> dict:
         "bucket": bucket,
         "vector_buckets": vector_buckets,
         "indexes": indexes,
+        "aliases": aliases,
         "files": files,
         "skipped_legacy": legacy,
     }
@@ -293,7 +302,26 @@ def restore(client, bucket: str, src, only=None, replace: bool = False, dry_run:
                 )
             restored.append(e["name"])
             log(f"restored {e['name']}" + (" (replaced)" if etag is not None else ""))
+    _restore_aliases(b, catalog.get("aliases", {}), restored, replace, log)
     return restored
+
+
+def _restore_aliases(b: _Bucket, aliases: dict, restored: list[str], replace: bool, log) -> None:
+    """Put back the backup's aliases of the indexes just restored. One the
+    bucket has already, pointing elsewhere, is kept, unless `replace`."""
+    current = b.store.list_aliases()
+    for alias, index in sorted(aliases.items()):
+        if index not in restored or current.get(alias) == index:
+            continue
+        if alias in current and not replace:
+            log(f"kept alias {alias} -> {current[alias]} (the backup's points to {index}; --replace to move it)")
+            continue
+        try:
+            b.store.set_alias(alias, index)
+        except (core.NameTakenError, core.IndexNotFoundError) as e:
+            log(f"alias {alias} not restored: {e}")
+            continue
+        log(f"alias {alias} -> {index}")
 
 
 def _verify(src: Path, key: str, info: dict | None) -> None:
