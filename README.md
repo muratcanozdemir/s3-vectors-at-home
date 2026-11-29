@@ -55,6 +55,7 @@ Also available: `pip install s3-vectors-at-home`, which installs the server and 
 | [Filters](docs/filters.md) | the metadata filter language |
 | [S3 Vectors API](docs/s3-vectors.md) | boto3 examples, limits, differences from AWS |
 | [CLI](docs/cli.md) | `s3-vectors-cli` commands and exit codes |
+| [Index a bucket of files](docs/index-a-bucket.md) | a script that indexes the text files in a MinIO bucket, and keeps the index in sync |
 | [Configuration](docs/configuration.md) | environment variables |
 | [Operations](docs/operations.md) | deploying, storage, concurrency, performance, metrics and logs, backups, upgrading |
 | [Development](docs/development.md) | tests, docs examples, releasing |

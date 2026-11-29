@@ -7,7 +7,10 @@ examples assert what they show (e.g. `curl -f`, `assert ...`).
 
 A block is skipped when the line just before it is
     <!-- docs-test: skip -->
-(for setup the harness has already done, such as starting the stack).
+(for setup the harness has already done, such as starting the stack). With
+    <!-- docs-test: file NAME -->
+there instead, the block isn't run but saved as NAME, for later blocks to
+use: a script a guide shows in full, say, then runs.
 
     uv run --all-extras python scripts/run_doc_examples.py docs/*.md
 """
@@ -20,6 +23,7 @@ from pathlib import Path
 
 FENCE = re.compile(r"^```(\w+)[^\n]*\n(.*?)^```", re.MULTILINE | re.DOTALL)
 SKIP = "<!-- docs-test: skip -->"
+SAVE = re.compile(r"^<!-- docs-test: file ([\w.-]+) -->$")
 
 
 def blocks(path: Path):
@@ -28,14 +32,19 @@ def blocks(path: Path):
         lang, body = m.group(1), m.group(2)
         before = text[: m.start()].rstrip().rsplit("\n", 1)[-1].strip()
         line = text[: m.start()].count("\n") + 1
-        yield lang, body, line, before == SKIP
+        saved = SAVE.match(before)
+        yield lang, body, line, before == SKIP, saved.group(1) if saved else None
 
 
 def main(paths: list[str]) -> int:
     ran = skipped = 0
     with tempfile.TemporaryDirectory() as work:
         for p in map(Path, paths):
-            for lang, body, line, skip in blocks(p):
+            for lang, body, line, skip, save_as in blocks(p):
+                if save_as:
+                    (Path(work) / save_as).write_text(body, encoding="utf-8")
+                    print(f"\n--- {p}:{line} saved as {save_as}", flush=True)
+                    continue
                 if lang not in ("bash", "python"):
                     continue
                 if skip:

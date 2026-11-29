@@ -51,7 +51,7 @@ uv sync --all-extras
 PATH=$PWD/.venv/bin:$PATH uv run python scripts/run_doc_examples.py docs/*.md
 ```
 
-Write examples that check what they show: `curl -sf … | jq -e '…'` for HTTP, and `assert` in Python. Put `<!-- docs-test: skip -->` on the line before a block that shouldn't run, such as one that starts the stack.
+Write examples that check what they show: `curl -sf … | jq -e '…'` for HTTP, and `assert` in Python. Put `<!-- docs-test: skip -->` on the line before a block that shouldn't run, such as one that starts the stack. `<!-- docs-test: file NAME -->` there instead saves the block as `NAME` without running it, so later blocks can run it: a script a guide shows in full, say.
 
 ## Embeddings
 
