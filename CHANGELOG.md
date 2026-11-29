@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.0](https://github.com/muratcanozdemir/s3-vectors-at-home/compare/v0.2.0...v0.3.0) (2026-11-29)
+
+
+### Features
+
+* embed with remote models through any OpenAI-compatible endpoint ([b439bc2](https://github.com/muratcanozdemir/s3-vectors-at-home/commit/b439bc2e1ff3232eb2c57f4889dbf4517646d8e6))
+* facet counts, search paging and min_score, document expiry, and S3 Vectors index modes ([9dffa3a](https://github.com/muratcanozdemir/s3-vectors-at-home/commit/9dffa3a3c97f5baa81204094e71ad040a3279440))
+* float16 and int8 precision, holding an index's vectors compressed in memory ([0e7a74d](https://github.com/muratcanozdemir/s3-vectors-at-home/commit/0e7a74d20e7db95478336eb5787d4919007c83cb))
+* incremental backups that download only new segments, and optional saved graphs ([89b8929](https://github.com/muratcanozdemir/s3-vectors-at-home/commit/89b8929e51d9601b5fac9cf5409607a55847de54))
+* keyword (BM25) and hybrid (RRF) search, in the text API and S3 Vectors ([f5f38c5](https://github.com/muratcanozdemir/s3-vectors-at-home/commit/f5f38c53e7983f1c44cd3e6d3d10c6c5d4a2c015))
+* re-rank searches with a cross-encoder; index aliases and reindexing ([7f6269d](https://github.com/muratcanozdemir/s3-vectors-at-home/commit/7f6269d01d185f6f934e0431c6309f200834a210))
+
 ## [0.2.0](https://github.com/muratcanozdemir/s3-vectors-at-home/compare/v0.1.1...v0.2.0) (2026-11-29)
 
 
