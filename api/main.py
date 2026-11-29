@@ -6,10 +6,11 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from api import s3vectors as _s3vectors
 from api.observability import ObservabilityMiddleware, record_route
-from vectorstore import logs, metrics
+from vectorstore import ingest, logs, metrics
 from vectorstore.core import (
     DEFAULT_INDEX,
     MAX_BATCH_QUERIES,
@@ -108,6 +109,13 @@ def name_taken(_request: Request, exc: NameTakenError):
 def model_unavailable(_request: Request, exc: ModelUnavailableError):
     # The server's setup, not the request: the model's files aren't there.
     return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
+@app.exception_handler(ingest.IngestError)
+def ingest_stopped(_request: Request, exc: ingest.IngestError):
+    # A streamed upload that stopped part-way: say how far it got, to resume.
+    return JSONResponse(status_code=400, content={"detail": str(exc), "uploaded": exc.uploaded,
+                                                  "through_line": exc.through_line})
 
 
 @app.exception_handler(ValueError)
@@ -242,6 +250,46 @@ def _document_routes(router: APIRouter, index_dep):
         docs = [(d.doc_id, d.text, d.metadata, d.expiry()) for d in payload.docs]  # all validated first
         count = get_store().add_documents(docs, index=index)
         return {"status": "ok", "count": count}
+
+    @router.post("/upload/stream")
+    async def upload_stream(
+        request: Request,
+        index: str = from_route,
+        batch_size: int = Query(ingest.BATCH_DOCS, ge=1, le=ingest.MAX_BATCH_DOCS),
+        skip_lines: int = Query(0, ge=0),
+    ):
+        """JSON Lines, one document a line, of any length: read as it
+        arrives and written a batch at a time (see vectorstore.ingest)."""
+        store = get_store()
+        batches = ingest.Batches(batch_size, skip=skip_lines)
+
+        async def write(batch):
+            count = 0
+            if batch[2]:
+                try:
+                    count = await run_in_threadpool(store.add_documents, batch[2], index)
+                except ValueError as e:
+                    batches.fail(f"lines {batch[0]:,}-{batch[1]:,}: {e}")
+            batches.written(batch, count)
+
+        pending = b""
+        async for chunk in request.stream():
+            pending += chunk
+            *lines, pending = pending.split(b"\n")
+            if len(pending) > ingest.MAX_LINE_BYTES:
+                batches.fail(f"line {batches.line + len(lines) + 1} is longer than {ingest.MAX_LINE_BYTES >> 20} MB")
+            for line in lines:
+                batch = batches.feed(line)
+                if batch is not None:
+                    await write(batch)
+        if pending:
+            batch = batches.feed(pending)
+            if batch is not None:
+                await write(batch)
+        batch = batches.finish()
+        if batch is not None:
+            await write(batch)
+        return {"status": "ok", **batches.summary()}
 
     @router.get("/document/{doc_id}")
     def get_doc(doc_id: str, index: str = from_route):

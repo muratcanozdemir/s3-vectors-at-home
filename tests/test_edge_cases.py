@@ -665,7 +665,7 @@ def test_cli_rejects_bad_json_arguments_cleanly(cli):
     "content,why",
     [
         ("{not json", "invalid JSON"),
-        ('{"doc_id": "a", "text": "t"}', "an object, not a list"),
+        ('{"doc_id": "a"}', "JSON Lines: missing text"),
         ('[{"doc_id": "a"}]', "missing text"),
         ('[{"doc_id": "a", "text": "t"}, {"doc_id": "b/c", "text": "t"}]', "one bad id"),
         (b"\xff\xfe not utf-8", "not UTF-8"),
