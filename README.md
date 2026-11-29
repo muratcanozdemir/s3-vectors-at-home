@@ -4,7 +4,7 @@
 
 A self-hosted vector store: **MinIO + FAISS + FastAPI**. One server, two APIs:
 
-- **A text API.** Send text, search by meaning, by keyword (BM25), or both (hybrid). Embeddings are built in (`all-MiniLM-L6-v2` on ONNX Runtime).
+- **A text API.** Send text, search by meaning, by keyword (BM25), or both (hybrid). Embeddings are built in (`all-MiniLM-L6-v2` on ONNX Runtime), or come from any OpenAI-compatible endpoint: Ollama, vLLM, OpenAI.
 - **The [Amazon S3 Vectors](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-vectors.html) API.** Point `boto3` or any AWS SDK at it and bring your own vectors. Full-text and hybrid `QueryVectors` work too.
 
 Search is exact by default, metadata filters included, and an index can opt into approximate (HNSW) search when it's big enough to need it. Any number of processes can safely write to the same bucket at once. And a write costs the same whether an index holds 50 documents or 50,000.

@@ -234,12 +234,13 @@ curl -sf -X POST localhost:8000/indexes/papers/documents/delete -H 'content-type
 
 ## Embedding models
 
-Each index embeds with one model, chosen when the index is created; the `default` index and older indexes use the default model. `GET /models` lists the choices:
+Each index embeds with one model, chosen when the index is created. The `default` index and older indexes use the default model, which is `all-MiniLM-L6-v2` unless the server sets `S3VAH_DEFAULT_MODEL`. `GET /models` lists the choices, built-in and remote, with the default in `default`:
 
 | Model | Languages | Window | Dimensions |
 |---|---|---|---|
 | `all-MiniLM-L6-v2` (default) | English | 256 tokens | 384 |
 | `paraphrase-multilingual-MiniLM-L12-v2` | 50+ languages | 128 tokens | 384 |
+| any [remote model](configuration.md#remote-models) the server is configured with | the model's | the model's | the model's |
 
 <!-- docs-test: skip -->
 ```bash

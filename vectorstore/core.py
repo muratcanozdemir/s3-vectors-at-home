@@ -24,7 +24,11 @@ from vectorstore import metrics
 from vectorstore.embedding import (
     DEFAULT_CHUNK_OVERLAP,
     DEFAULT_MODEL,
-    OnnxEmbedder,
+    MODELS,
+    ModelUnavailableError,
+    available_models,
+    default_model_from_env,
+    load_embedder,
     model_spec,
 )
 from vectorstore.filters import FilterIndex, validate_filter, validate_metadata
@@ -36,6 +40,7 @@ from vectorstore.fulltext import (
     metadata_text,
     top,
 )
+from vectorstore.remote_embedding import RemoteModelSpec
 from vectorstore.vectors import (
     APPROXIMATE,
     FlatVectors,
@@ -942,6 +947,8 @@ class VectorStore:
         graph_builder: ThreadPoolExecutor | None = None,
         graph_build_threads: int | None = None,
         embedder_factory=None,
+        models: dict | None = None,
+        default_model: str | None = None,
         graph_save: bool | None = None,
     ):
         """`prefix`, `default_index`, `index_name_re` and `raw_vectors` let one
@@ -972,9 +979,13 @@ class VectorStore:
         (for short-lived processes such as the CLI, which would otherwise
         wait at exit for a graph nobody will use).
 
+        `models` is {name: spec} of the embedding models text indexes can
+        be created with (default: the built-in vectorstore.embedding.MODELS;
+        see `available_models` for remote ones), and `default_model` the one
+        new text indexes use when none is given (default: all-MiniLM-L6-v2).
         `embedder` is the default model's embedder; `embedder_factory(name)`
         loads another model's the first time an index created with it is
-        used (default: OnnxEmbedder.from_hub).
+        used (default: `load_embedder` of its spec).
         """
         if compaction not in ("background", "inline", "off"):
             raise ValueError("compaction must be 'background', 'inline' or 'off'")
@@ -986,10 +997,13 @@ class VectorStore:
         self._raw = raw_vectors
         self._chunk_overlap = chunk_overlap
         self._client = client
+        self._models = dict(MODELS) if models is None else dict(models)
+        self._default_model = default_model or DEFAULT_MODEL
+        model_spec(self._default_model, self._models)
         self._embedders: dict[str, object] = {}
         if embedder is not None:
-            self._embedders[getattr(embedder, "name", DEFAULT_MODEL)] = embedder
-        self._embedder_factory = embedder_factory or OnnxEmbedder.from_hub
+            self._embedders[getattr(embedder, "name", self._default_model)] = embedder
+        self._embedder_factory = embedder_factory or (lambda name: load_embedder(self._models[name]))
         self._embedders_lock = threading.Lock()
         self._dims: dict[str, int] = {}
         self._bucket = bucket
@@ -1145,12 +1159,18 @@ class VectorStore:
             except Exception:
                 logger.warning("could not delete %s; a later compaction will", key, exc_info=True)
 
-    def _embedder(self, model: str = DEFAULT_MODEL):
+    def _embedder(self, model: str | None = None):
         """Model `model`'s embedder, loaded on first use (outside the index
-        lock: loading a model takes seconds). Raises ModelUnavailableError."""
+        lock: loading a model takes seconds). Raises ModelUnavailableError,
+        also for a model this server doesn't have (an index created with a
+        remote model since removed from S3VAH_REMOTE_MODELS, say). None:
+        the default model."""
+        model = model or self._default_model
         embedder = self._embedders.get(model)
         if embedder is None:
-            model_spec(model)  # ValueError for an unknown name
+            if model not in self._models:
+                raise ModelUnavailableError(
+                    f"embedding model {model!r} isn't configured on this server; available: {', '.join(self._models)}")
             with self._embedders_lock:
                 embedder = self._embedders.get(model)
                 if embedder is None:
@@ -1161,25 +1181,30 @@ class VectorStore:
                                 extra={"model": model, "seconds": round(time.perf_counter() - started, 3)})
         return embedder
 
-    def _embed_many(self, texts: list[str], model: str = DEFAULT_MODEL) -> np.ndarray:
+    def _embed_many(self, texts: list[str], model: str | None = None, queries: bool = False) -> np.ndarray:
+        """Embed `texts` with `model`: as search queries if `queries` (a
+        model may embed queries differently, with a prefix), else as documents."""
+        model = model or self._default_model
         embedder = self._embedder(model)
         started = time.perf_counter()
-        vecs = embedder.encode(texts, normalize_embeddings=True)
+        encode_queries = getattr(embedder, "encode_queries", None) if queries else None
+        vecs = encode_queries(texts) if encode_queries else embedder.encode(texts, normalize_embeddings=True)
         metrics.embed_duration.labels(model).observe(time.perf_counter() - started)
         metrics.embedded_texts.labels(model).inc(len(texts))
         return np.asarray(vecs, dtype=np.float32).reshape(len(texts), -1)
 
-    def _embed(self, text: str, model: str = DEFAULT_MODEL) -> np.ndarray:
+    def _embed(self, text: str, model: str | None = None) -> np.ndarray:
         return self._embed_many([text], model)[0]
 
-    def _chunk_spans(self, text: str, model: str = DEFAULT_MODEL) -> list[tuple[int, int]]:
+    def _chunk_spans(self, text: str, model: str | None = None) -> list[tuple[int, int]]:
         """Spans of `text` to embed one vector each (see OnnxEmbedder.chunk_spans)."""
         split = getattr(self._embedder(model), "chunk_spans", None)
         if self._chunk_overlap is None or split is None:
             return [(0, len(text))]
         return split(text, self._chunk_overlap) or [(0, len(text))]
 
-    def _embedding_dim(self, model: str = DEFAULT_MODEL) -> int:
+    def _embedding_dim(self, model: str | None = None) -> int:
+        model = model or self._default_model
         if model not in self._dims:
             self._dims[model] = int(self._embed("dimension probe", model).shape[0])
         return self._dims[model]
@@ -1193,7 +1218,15 @@ class VectorStore:
         if cached is None:
             with self._lock:
                 cached = self._ensure(index)
-        return cached.state.model or DEFAULT_MODEL
+        model = cached.state.model or DEFAULT_MODEL
+        recorded = cached.manifest.get("model_fingerprint")
+        spec = self._models.get(model)
+        if recorded is not None and isinstance(spec, RemoteModelSpec) and spec.fingerprint != recorded:
+            raise ModelUnavailableError(
+                f"index {index!r} was created with embedding model {model!r} as {recorded}, but it's now configured "
+                f"as {spec.fingerprint}: its vectors wouldn't be comparable. Restore the model's settings, or "
+                "create a new index")
+        return model
 
     def _graph_key(self, name: str, incarnation: str) -> str:
         return f"{self._prefix}{GRAPH_PREFIX}{name}/{incarnation}.hnsw"
@@ -1429,9 +1462,9 @@ class VectorStore:
             initial = self._initial_records(name)
             if initial is None:
                 raise IndexNotFoundError(name)
-            dim, records = initial
+            dim, records, model = initial
             try:
-                self._create(name, dim, records)
+                self._create(name, dim, records, model=model)
             except _WriteConflict:
                 continue  # someone else created it first: use theirs
         raise IndexWriteConflictError("index kept changing while being created; retry the operation")
@@ -1446,6 +1479,9 @@ class VectorStore:
         if model is None and not self._raw:
             model = DEFAULT_MODEL
         manifest = _new_manifest(dim, uuid.uuid4().hex[:16], metric, self._raw, config, search, model)
+        spec = self._models.get(model) if model else None
+        if isinstance(spec, RemoteModelSpec):
+            manifest["model_fingerprint"] = spec.fingerprint
         seg_key = None
         if records:
             blob = _encode_segment(dim, records)
@@ -1462,18 +1498,20 @@ class VectorStore:
                 self._delete_quietly([seg_key])
             raise
 
-    def _initial_records(self, name: str) -> tuple[int, list[tuple]] | None:
-        """(dim, records) to create index `name` from; None if it doesn't exist."""
+    def _initial_records(self, name: str) -> tuple[int, list[tuple], str | None] | None:
+        """(dim, records, model) to create index `name` from; None if it
+        doesn't exist. Model None: the default model of earlier versions,
+        whose vectors legacy layouts hold."""
         blob = self._get_if_exists(self._v3key(name))
         if blob is not None:
-            return _decode_v3(blob, self._v3key(name))
+            return (*_decode_v3(blob, self._v3key(name)), None)
         if name != self._default or self._prefix:
             return None  # legacy layouts only ever held the root default index
         legacy = self._legacy_docs()
         if not legacy:
-            return self._embedding_dim(), []
+            return self._embedding_dim(self._default_model), [], self._default_model
         dim = next(iter(legacy.values()))[0].shape[0]
-        return dim, [(None, d, text, {}, (vec.reshape(1, -1), 0), None) for d, (vec, text) in legacy.items()]
+        return dim, [(None, d, text, {}, (vec.reshape(1, -1), 0), None) for d, (vec, text) in legacy.items()], None
 
     def _legacy_docs(self) -> dict[str, tuple[np.ndarray, str]]:
         """{doc_id: (vector, text)} from a v1/v2 bucket; {} if there is none.
@@ -1820,15 +1858,17 @@ class VectorStore:
         if self._raw:
             if model is not None:
                 raise ValueError("indexes of caller-given vectors have no embedding model")
+            if not dim:
+                raise ValueError("an index of caller-given vectors needs its dimension")
         else:
-            model = model or DEFAULT_MODEL
-            model_spec(model)
+            model = model or self._default_model
+            model_spec(model, self._models)
             dim = dim or self._embedding_dim(model)
         if name == self._default or self._etag(self._v3key(name)) is not None:
             raise IndexAlreadyExistsError(name)
         with self._lock:
             try:
-                self._create(name, dim or self._embedding_dim(), [], metric, config, search, model)
+                self._create(name, dim, [], metric, config, search, model)
             except _WriteConflict:
                 raise IndexAlreadyExistsError(name) from None
 
@@ -2335,7 +2375,7 @@ class VectorStore:
         model = self._index_model(index)
 
         def embed(model):
-            vecs = self._embed_many([reqs[i][0] for i in embedded], model) if embedded else None
+            vecs = self._embed_many([reqs[i][0] for i in embedded], model, queries=True) if embedded else None
             return {i: vecs[n] for n, i in enumerate(embedded)}
 
         vectors = embed(model)
@@ -2378,6 +2418,16 @@ class VectorStore:
         self._check_name(index)
         with self._lock:
             return len(self._ensure(index).state.docs)
+
+    def models(self) -> dict:
+        """{name: spec} of the embedding models text indexes can be created
+        with: vectorstore.embedding.ModelSpec, or RemoteModelSpec for a remote one."""
+        return dict(self._models)
+
+    @property
+    def default_model(self) -> str:
+        """The model new text indexes use when created without one."""
+        return self._default_model
 
     def embedding_model_name(self, index: str = DEFAULT_INDEX) -> str:
         """The embedding model text index `index` was created with."""
@@ -2582,9 +2632,14 @@ def get_store() -> VectorStore:
                 # contend for cores: a 0.05 ms search over 1,000 docs took
                 # ~18 ms. A single-query flat search runs on one thread anyway.
                 faiss.omp_set_num_threads(1)
+                models = available_models()
+                default_model = default_model_from_env(models)
                 _store = VectorStore(
                     client,
-                    OnnxEmbedder.from_hub(),
+                    # Loaded now, so the first request doesn't wait for it.
+                    load_embedder(models[default_model]),
+                    models=models,
+                    default_model=default_model,
                     chunk_overlap=_chunk_overlap_from_env(),
                     cache=IndexCache(_cache_budget_from_env()),
                     graph_build=os.environ.get("S3VAH_GRAPH_BUILD", "").strip() or "background",

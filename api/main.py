@@ -21,7 +21,7 @@ from vectorstore.core import (
     IndexWriteConflictError,
     get_store,
 )
-from vectorstore.embedding import DEFAULT_MODEL, MODELS, ModelUnavailableError
+from vectorstore.embedding import ModelUnavailableError, describe_model
 
 # Before anything logs: one format for the app's lines and uvicorn's.
 logs.configure()
@@ -146,7 +146,7 @@ class DeleteByFilter(BaseModel):
 
 class IndexCreate(BaseModel):
     name: str
-    model: str | None = Field(None, description=f"Embedding model (see GET /models); default {DEFAULT_MODEL}")
+    model: str | None = Field(None, description="Embedding model (see GET /models); default: the server's default")
     search: Literal["exact", "approximate"] = Field(
         "exact", description="exact (default): every search is exact; approximate: an HNSW graph, much faster on large indexes"
     )
@@ -286,14 +286,8 @@ def create_index(payload: IndexCreate):
 @app.get("/models")
 def list_models():
     """The embedding models an index can be created with."""
-    return {
-        "default": DEFAULT_MODEL,
-        "models": [
-            {"name": m.name, "model_id": m.model_id, "revision": m.revision, "max_tokens": m.max_seq_length,
-             "languages": m.languages}
-            for m in MODELS.values()
-        ],
-    }
+    store = get_store()
+    return {"default": store.default_model, "models": [describe_model(m) for m in store.models().values()]}
 
 
 @app.delete("/indexes/{index}")

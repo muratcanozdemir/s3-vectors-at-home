@@ -13,6 +13,9 @@ services:
       # API worker processes, and ONNX Runtime threads per worker (~ cores / workers).
       WEB_CONCURRENCY: ${WEB_CONCURRENCY:-1}
       S3VAH_EMBED_THREADS: ${S3VAH_EMBED_THREADS:-}
+      # Remote embedding models (docs/configuration.md#remote-models), and the default for new indexes.
+      S3VAH_REMOTE_MODELS: ${S3VAH_REMOTE_MODELS:-}
+      S3VAH_DEFAULT_MODEL: ${S3VAH_DEFAULT_MODEL:-}
     ports:
       - "8000:8000"
     depends_on:

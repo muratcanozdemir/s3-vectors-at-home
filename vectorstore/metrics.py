@@ -62,6 +62,11 @@ model_loads = Counter("s3vah_model_loads_total", "Embedding models loaded into m
 searches = Counter(
     "s3vah_searches_total", "Searches run, by kind: exact or approximate vector search, full-text (text), or hybrid.", ["search"]
 )
+embedding_requests = Counter(
+    "s3vah_embedding_requests_total",
+    "Requests to remote embedding endpoints, by model and result (ok, retried, failed).",
+    ["model", "result"],
+)
 search_duration = Histogram(
     "s3vah_search_seconds", "Time to search an index for one query, not counting embedding it.",
     ["search"], buckets=_BUCKETS,
