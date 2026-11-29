@@ -5,7 +5,7 @@ import sys
 
 from minio.error import S3Error
 
-from vectorstore import backup, evaluate, logs
+from vectorstore import backup, evaluate, ingest, logs
 from vectorstore.backup import BackupError
 from vectorstore.core import (
     BUCKET,
@@ -41,8 +41,20 @@ def cmd_upload(args):
 
 
 def cmd_bulk_upload(args):
-    with open(args.file, "r", encoding="utf-8") as f:
-        docs = json.load(f)
+    f = sys.stdin if args.file == "-" else open(args.file, encoding="utf-8")  # noqa: SIM115 -- closed below
+    try:
+        first = f.read(1)
+        while first.isspace():
+            first = f.read(1)
+        if first != "[":  # not one JSON list: JSON Lines, streamed
+            _bulk_upload_lines(args, first, f)
+            return
+        if args.skip_lines:
+            raise ValueError("--skip-lines applies to JSON Lines files, not a JSON list")
+        docs = json.loads(first + f.read())
+    finally:
+        if f is not sys.stdin:
+            f.close()
     if not isinstance(docs, list) or not all(
         isinstance(d, dict) and "doc_id" in d and "text" in d for d in docs
     ):
@@ -54,6 +66,33 @@ def cmd_bulk_upload(args):
     except ValueError as e:
         raise ValueError(f"{e} (nothing was uploaded)") from None
     print(f"Bulk uploaded {count} documents.")
+
+
+def _bulk_upload_lines(args, first: str, f):
+    def lines():
+        rest = f.readline()
+        if first or rest:
+            yield first + rest
+        yield from f
+
+    shown = []
+
+    def progress(read, uploaded):
+        print(f"\r{read:,} lines, {uploaded:,} documents", end="", file=sys.stderr, flush=True)
+        shown.append(True)
+
+    def end_progress():
+        if shown:
+            print(file=sys.stderr)
+
+    try:
+        got = ingest.ingest(get_store(), lines(), args.index, batch_docs=args.batch_size, skip=args.skip_lines,
+                            progress=progress)
+    except ingest.IngestError as e:
+        end_progress()
+        raise ValueError(f"{e}; to go on from there, add --skip-lines {e.through_line}") from None
+    end_progress()
+    print(f"Bulk uploaded {got['count']} documents.")
 
 
 def cmd_search(args):
@@ -264,7 +303,12 @@ def build_parser() -> argparse.ArgumentParser:
     up.set_defaults(func=cmd_upload)
 
     bup = subp.add_parser("bulk-upload", parents=[index_opt], help="Bulk upload from JSON file")
-    bup.add_argument("--file", required=True, help="JSON list of {doc_id, text[, metadata]}")
+    bup.add_argument("--file", required=True,
+                     help="a JSON list of {doc_id, text[, metadata]}, or JSON Lines (one a line, streamed); - for stdin")
+    bup.add_argument("--batch-size", type=int, default=ingest.BATCH_DOCS,
+                     help=f"JSON Lines: documents embedded and written at a time (default {ingest.BATCH_DOCS})")
+    bup.add_argument("--skip-lines", type=int, default=0, metavar="N",
+                     help="JSON Lines: start after line N, to resume an upload that stopped there")
     bup.set_defaults(func=cmd_bulk_upload)
 
     s = subp.add_parser("search", parents=[index_opt], help="Search for docs by text query")
@@ -376,15 +420,15 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("alias")
     a.set_defaults(func=cmd_aliases_delete)
 
-    bk = subp.add_parser("backup", help="Back up every index (text API and S3 Vectors) to a new local directory")
-    bk.add_argument("dir", help="directory to create (or an empty one)")
+    bk = subp.add_parser("backup", help="Back up every index (text API and S3 Vectors) to a new local directory, or a bucket")
+    bk.add_argument("dir", help="directory to create (or an empty one), or s3://BUCKET/PREFIX (an empty prefix)")
     bk.add_argument("--base", metavar="DIR",
-                    help="an earlier backup: take the segments it has from it (hard-linked), download only the rest")
+                    help="an earlier backup (of the same kind): take the segments it has from it, copy only the rest")
     bk.add_argument("--graphs", action="store_true",
                     help="also copy approximate indexes' saved graphs, so restored indexes needn't build them")
     bk.set_defaults(func=cmd_backup)
     rs = subp.add_parser("restore", help="Restore indexes from a backup directory")
-    rs.add_argument("dir", help="a directory made by 'backup'")
+    rs.add_argument("dir", help="a directory or s3://BUCKET/PREFIX made by 'backup'")
     rs.add_argument("--index", action="append", metavar="NAME",
                     help="restore only this index (repeatable); S3 Vectors indexes are BUCKET/INDEX")
     rs.add_argument("--replace", action="store_true", help="overwrite indexes that exist already")

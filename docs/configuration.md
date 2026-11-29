@@ -10,6 +10,7 @@ Everything is set with environment variables. The same variables apply to the se
 | `MINIO_ACCESS_KEY` | *(required)* | access key |
 | `MINIO_SECRET_KEY` | *(required)* | secret key |
 | `MINIO_SECURE` | `false` | `true` to connect over HTTPS |
+| `S3VAH_BACKUP_ENDPOINT` | unset: the store above | `host:port` of another S3-compatible store for [backups to a bucket](operations.md#backups-in-a-bucket) (`s3://...`), with `S3VAH_BACKUP_ACCESS_KEY`, `S3VAH_BACKUP_SECRET_KEY` and `S3VAH_BACKUP_SECURE` (`true` for HTTPS) |
 
 - **The bucket** is named `vectors` and is created on first start if it doesn't exist. Text-API indexes live at its root (`indexes/`, `segments/`); S3 Vectors data lives under `s3vectors/`.
 - **Startup checks:** the server checks at startup that the store enforces conditional writes, and refuses to start if it doesn't. See [Operations](operations.md#requirements).

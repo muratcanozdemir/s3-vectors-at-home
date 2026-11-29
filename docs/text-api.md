@@ -77,6 +77,21 @@ curl -sf -X POST localhost:8000/indexes/papers/upload/bulk -H 'content-type: app
 
 A bulk upload is all-or-nothing on validation: every document is checked first, and one bad `doc_id` or metadata value rejects the whole batch with a 400, writing nothing. If a `doc_id` repeats within a batch, the last one wins.
 
+**Large uploads, streamed.** `POST /upload/stream` takes [JSON Lines](https://jsonlines.org/): one document a line, with the same fields as `/upload`. The server reads the lines as they arrive and writes them 256 at a time, so an upload can be any size without the body ever being held in memory. `curl -T FILE -X POST` streams a file without reading it into memory first; `-T -` streams stdin.
+
+```bash
+printf '%s\n' \
+  '{"doc_id": "stream-1", "text": "Streamed in, one line at a time.", "metadata": {"via": "stream"}}' \
+  '{"doc_id": "stream-2", "text": "Each batch is embedded and written as it fills.", "metadata": {"via": "stream"}}' \
+  | curl -sf -X POST -T - localhost:8000/indexes/papers/upload/stream -H 'content-type: application/x-ndjson' \
+  | jq -e '. == {"status": "ok", "count": 2, "lines": 2}'
+curl -sf -X POST localhost:8000/indexes/papers/documents/delete -H 'content-type: application/json' \
+  -d '{"filter": {"via": "stream"}}' | jq -e '.deleted == 2'
+```
+
+- **Batches:** `?batch_size=N` (1–10,000, default 256) sets how many documents are embedded and written at a time. A batch is also cut at 8 MB of lines. A line can be up to 64 MB.
+- **Errors stop the upload, not undo it.** Each batch is all-or-nothing, but the batches before a bad line or a rejected batch stay written. The 400 says how far it got: `{"detail": "line 3 isn't valid JSON: ... (uploaded 2 document(s), through line 2)", "uploaded": 2, "through_line": 2}`. Fix the line and send the rest with `?skip_lines=2`, which skips that many lines first. Sending documents again replaces them, so resending everything is safe too.
+
 **Rules:**
 
 - **`doc_id`:** a non-empty string of up to 512 characters, without `/`.
@@ -466,7 +481,7 @@ Errors come back as `{"detail": ...}` with these status codes:
 
 | Status | When |
 |---|---|
-| 400 | invalid input: a bad `doc_id`, metadata or filter (`{"detail": "unknown operator '$regex' for 'year'"}`); a bad index name; deleting `default`; an expiry not in the future; a search with neither `query` nor `like`, or `like` naming a missing document |
+| 400 | invalid input (a [streamed upload](#adding-documents) also says how far it got): a bad `doc_id`, metadata or filter (`{"detail": "unknown operator '$regex' for 'year'"}`); a bad index name; deleting `default`; an expiry not in the future; a search with neither `query` nor `like`, or `like` naming a missing document |
 | 404 | an unknown index, alias or document |
 | 409 | creating an index that already exists; a name taken by an index or an alias; deleting an index that aliases point to |
 | 422 | a malformed body or a parameter out of range, such as `top_k: 0` (FastAPI's validation format) |
