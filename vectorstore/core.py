@@ -43,6 +43,7 @@ from vectorstore.fulltext import (
 from vectorstore.remote_embedding import RemoteModelSpec
 from vectorstore.vectors import (
     APPROXIMATE,
+    FLOAT32,
     FlatVectors,
     HnswVectors,
     build_threads_from_env,
@@ -507,7 +508,8 @@ class _IndexState:
         self._filter_entries = 0  # filter index entries counted in nbytes
         self._text_entries = 0  # full-text index entries counted in nbytes
         self._vector_bytes = (
-            int(4.4 * dim) + 56 + (4 * dim + 112 if raw else 0) + self.vectors.extra_bytes_per_vector
+            int(1.1 * self.vectors.bytes_per_vector) + 56 + (4 * dim + 112 if raw else 0)
+            + self.vectors.extra_bytes_per_vector
         )
 
     def _count_filter_bytes(self):
@@ -1273,7 +1275,8 @@ class VectorStore:
     def _new_state(self, manifest: dict, name: str | None = None) -> "_IndexState":
         dim = manifest["dim"]
         search = manifest.get("search") or search_config()
-        vectors = None
+        kind = search.get("precision", FLOAT32)
+        vectors = FlatVectors(dim, kind)
         if search["mode"] == APPROXIMATE:
             builder = None
             if self._graph_build == "background":
@@ -1289,6 +1292,7 @@ class VectorStore:
                 builder=builder,
                 build_threads=self._graph_build_threads,
                 build=self._graph_build != "off",
+                precision=kind,
             )
             if self._graph_save and name is not None:
                 incarnation = manifest["incarnation"]
@@ -1952,10 +1956,12 @@ class VectorStore:
         return self.index_stats(index)
 
     def index_stats(self, index: str = DEFAULT_INDEX) -> dict:
-        """{"documents", "vectors", "segments", "bytes", "search", "graph_ready"}
-        (vectors: one per chunk; bytes: all segments, live or not; search:
-        "exact" or "approximate"; graph_ready: whether an approximate index's
-        graph is built, so searches use it, or still exact)."""
+        """{"documents", "vectors", "segments", "bytes", "search", "precision",
+        "graph_ready"} (vectors: one per chunk; bytes: all segments, live or
+        not; search: "exact" or "approximate"; precision: how the vectors are
+        held in memory, "float32", "float16" or "int8"; graph_ready: whether
+        an approximate index's graph is built, so searches use it, or still
+        exact)."""
         self._check_name(index)
         with self._lock:
             cached = self._ensure(index)
@@ -1966,6 +1972,7 @@ class VectorStore:
                 "segments": len(entries),
                 "bytes": sum(e["bytes"] for e in entries),
                 "search": cached.state.vectors.mode,
+                "precision": cached.state.vectors.kind,
                 "graph_ready": getattr(cached.state.vectors, "has_graph", False),
             }
 
@@ -2240,18 +2247,30 @@ class VectorStore:
                         else:
                             patched[k] = v
                     new_metadata = validate_metadata(patched)
-                labels = np.array([key, *doc.get("labels", ())], dtype=np.int64)
-                vectors = state.vectors.get(labels)
-                if state.raw and state.metric == "cosine":
+                model = state.model
+                vectors = None
+                if state.raw:
                     vectors = doc["vector"].reshape(1, -1)  # the vector as given, not its unit-length copy
-                record = (None, doc_id, doc["text"], new_metadata, (vectors, 0), doc.get("spans"))
+                elif state.vectors.lossless:
+                    vectors = state.vectors.get(np.array([key, *doc.get("labels", ())], dtype=np.int64))
+            if vectors is None:
+                # Held compressed: what's in memory isn't the vector as stored,
+                # and writing it back would lose precision for good. Embed the
+                # text again instead (outside the lock; `check` sees to it
+                # that the document hasn't changed meanwhile).
+                text, spans = seen[0], seen[2] or [(0, len(seen[0]))]
+                vectors = self._embed_many([text[a:b] for a, b in spans], model)
+            record = (None, doc_id, seen[0], new_metadata, (vectors, 0), seen[2])
 
-                def check(state: _IndexState, seen=seen) -> bool:
-                    current = state.docs.get(state.by_id.get(doc_id, -1))
-                    if current is None or (current["text"], current["metadata"], current.get("spans")) != seen:
-                        raise _DocumentChanged
-                    return True
+            def check(state: _IndexState, seen=seen, model=model) -> bool:
+                current = state.docs.get(state.by_id.get(doc_id, -1))
+                if current is None or (current["text"], current["metadata"], current.get("spans")) != seen:
+                    raise _DocumentChanged
+                if state.model != model:
+                    raise _DocumentChanged  # the index was re-created meanwhile
+                return True
 
+            with self._lock:
                 try:
                     self._commit(index, [record], check)
                 except _DocumentChanged:

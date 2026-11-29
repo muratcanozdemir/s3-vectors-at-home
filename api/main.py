@@ -153,6 +153,10 @@ class IndexCreate(BaseModel):
     m: int | None = Field(None, description="approximate only: HNSW links per vector (4-128, default 32)")
     ef_construction: int | None = Field(None, description="approximate only: build-time candidate list (8-1024, default 64)")
     ef_search: int | None = Field(None, description="approximate only: search-time candidate list (8-4096, default 64)")
+    precision: Literal["float32", "float16", "int8"] = Field(
+        "float32", description="how vectors are held in memory: float32 (exact), float16 (half the memory, "
+                               "next to no recall lost) or int8 (a quarter, a few points of recall)"
+    )
 
 
 # -- documents: the same routes at "/" (default index) and "/indexes/{index}"
@@ -237,6 +241,7 @@ def _document_routes(router: APIRouter, index_dep):
             "document_count": stats["documents"],
             "vector_count": stats["vectors"],
             "search": stats["search"],
+            "precision": stats["precision"],
             "graph_ready": stats["graph_ready"],
             "segments": stats["segments"],
             "storage_bytes": stats["bytes"],
@@ -278,7 +283,9 @@ def create_index(payload: IndexCreate):
     params = {"m": payload.m, "ef_construction": payload.ef_construction, "ef_search": payload.ef_search}
     if payload.search == "exact" and any(v is not None for v in params.values()):
         raise HTTPException(status_code=400, detail="m, ef_construction and ef_search apply to approximate search only")
-    search = {"mode": payload.search, **params} if payload.search == "approximate" else None
+    search = {"mode": payload.search, "precision": payload.precision}
+    if payload.search == "approximate":
+        search.update(params)
     get_store().create_index(payload.name, search=search, model=payload.model)
     return {"status": "created", "index": payload.name}
 

@@ -11,6 +11,11 @@ created:
   ~3.7 ms, finding the true top 10 ~100% of the time), at the cost of a graph
   that takes seconds to build and ~300 bytes a vector.
 
+Either can hold its vectors compressed, chosen per index too (`precision` in
+the search config): "float16" halves their memory and loses next to no
+recall; "int8" quarters it, for a few points of recall. Distances are then
+computed from the compressed vectors, so they're close, not exact.
+
 Vectors are identified by int64 labels the caller assigns. Callers serialise
 all calls with their own lock, which `HnswVectors` also takes (as `lock`)
 when a background graph build finishes.
@@ -68,21 +73,37 @@ PARALLEL_ADD = 256
 RESAVE_FRACTION = 0.25
 REUSE_MAX_NEW_FRACTION = 0.25
 GRAPH_MAGIC = b"S3VAH-HNSW\x01"
+# Precision: how an index holds its vectors in memory, as given or compressed.
+FLOAT32, FLOAT16, INT8 = "float32", "float16", "int8"
+PRECISIONS = (FLOAT32, FLOAT16, INT8)
+# int8 needs each dimension's range, learnt from vectors: an exact index
+# holds float32 until it has this many, then compresses them all; an
+# approximate one compresses when it builds its graph. Later vectors outside
+# the range are clipped to it, so it's widened by this fraction each way
+# (measured on 100,000 clustered vectors: recall@10 0.97-0.98 whether learnt
+# from 1,000 vectors or all of them; without the margin, 0.95 from 1,000).
+INT8_TRAIN_VECTORS = 1000
+INT8_RANGE_MARGIN = 0.2
 
 
-def search_config(mode: str | None = None, **params) -> dict:
-    """The manifest's "search" setting for an index: {"mode", ...params}."""
+def search_config(mode: str | None = None, precision: str | None = None, **params) -> dict:
+    """The manifest's "search" setting for an index: {"mode", ...params},
+    plus "precision" if its vectors are held compressed ("float16" or "int8")."""
     mode = mode or EXACT
+    precision = precision or FLOAT32
+    if precision not in PRECISIONS:
+        raise ValueError(f"precision must be one of {list(PRECISIONS)}, not {precision!r}")
+    held = {} if precision == FLOAT32 else {"precision": precision}
     if mode == EXACT:
-        if params:
+        if any(v is not None for v in params.values()):
             raise ValueError("exact search takes no parameters")
-        return {"mode": EXACT}
+        return {"mode": EXACT, **held}
     if mode != APPROXIMATE:
         raise ValueError(f"search must be '{EXACT}' or '{APPROXIMATE}', not {mode!r}")
     out = {"mode": APPROXIMATE, "m": DEFAULT_HNSW_M, "ef_construction": DEFAULT_EF_CONSTRUCTION,
-           "ef_search": DEFAULT_EF_SEARCH}
+           "ef_search": DEFAULT_EF_SEARCH, **held}
     for key, value in params.items():
-        if key not in out or key == "mode":
+        if key not in out or key in ("mode", "precision"):
             raise ValueError(f"unknown approximate search parameter {key!r}")
         if value is None:
             continue
@@ -108,6 +129,37 @@ def build_threads_from_env() -> int:
     return value
 
 
+def bytes_per_vector(dim: int, kind: str) -> int:
+    """Memory one vector takes held as `kind`."""
+    return {FLOAT32: 4, FLOAT16: 2, INT8: 1}[kind] * dim
+
+
+def _quantizer(dim: int, kind: str, train: np.ndarray | None = None):
+    """An empty FAISS index holding `kind` (float16 or int8) vectors; int8
+    learns its ranges from `train`."""
+    qt = faiss.ScalarQuantizer.QT_fp16 if kind == FLOAT16 else faiss.ScalarQuantizer.QT_8bit
+    sq = faiss.IndexScalarQuantizer(dim, qt, faiss.METRIC_L2)
+    if kind == INT8:
+        sq.sq.rangestat = faiss.ScalarQuantizer.RS_minmax
+        sq.sq.rangestat_arg = INT8_RANGE_MARGIN
+        sq.train(train)
+    return sq
+
+
+def _codes(index, rows: int) -> np.ndarray:
+    """A flat-codes index's stored codes, (rows, code size) uint8, without copying."""
+    return faiss.rev_swig_ptr(index.codes.data(), rows * index.code_size).reshape(rows, index.code_size)
+
+
+def _decode(index, rows: int, which=None) -> np.ndarray:
+    """Rows `which` (default: all) of a flat index's vectors, as a new float32 array."""
+    if isinstance(index, faiss.IndexFlatL2):
+        view = faiss.rev_swig_ptr(index.get_xb(), rows * index.d).reshape(rows, index.d)
+        return np.array(view if which is None else view[which])
+    codes = _codes(index, rows)
+    return index.sa_decode(np.ascontiguousarray(codes if which is None else codes[which]))
+
+
 def encode_graph(graph, labels: np.ndarray, alive: np.ndarray, incarnation: str, m: int, ef_construction: int):
     """A saved graph as buffers to write in order: GRAPH_MAGIC, an 8-byte
     header length, a JSON header, every node's label (int64) and whether
@@ -116,16 +168,26 @@ def encode_graph(graph, labels: np.ndarray, alive: np.ndarray, incarnation: str,
     nodes = graph.ntotal
     if len(labels) != nodes or len(alive) != nodes:
         raise ValueError("labels and alive must have one entry per graph node")
-    header = json.dumps({"format": 1, "dim": graph.d, "m": m, "ef_construction": ef_construction,
-                         "nodes": nodes, "incarnation": incarnation}).encode()
+    kind = FLOAT32 if isinstance(graph, faiss.IndexHNSWFlat) else _kind_of(faiss.downcast_index(graph.storage))
+    header = {"format": 1, "dim": graph.d, "m": m, "ef_construction": ef_construction, "nodes": nodes,
+              "incarnation": incarnation}
+    if kind != FLOAT32:
+        header["precision"] = kind
+    header = json.dumps(header).encode()
     return [GRAPH_MAGIC, struct.pack(">Q", len(header)), header, np.ascontiguousarray(labels, dtype="<i8").data,
             np.ascontiguousarray(alive, dtype=np.uint8).data, faiss.serialize_index(graph).data]
 
 
-def decode_graph(blob, dim: int, m: int, ef_construction: int, incarnation: str):
+def _kind_of(storage) -> str:
+    if isinstance(storage, faiss.IndexFlatL2):
+        return FLOAT32
+    return FLOAT16 if storage.sq.qtype == faiss.ScalarQuantizer.QT_fp16 else INT8
+
+
+def decode_graph(blob, dim: int, m: int, ef_construction: int, incarnation: str, precision: str = FLOAT32):
     """(graph, labels, alive) from encode_graph's bytes. Raises ValueError if
     they're damaged or don't belong to this index (another incarnation,
-    dimension, M or efConstruction)."""
+    dimension, M, efConstruction or precision)."""
     view = memoryview(blob)
     try:
         if bytes(view[: len(GRAPH_MAGIC)]) != GRAPH_MAGIC:
@@ -137,6 +199,8 @@ def decode_graph(blob, dim: int, m: int, ef_construction: int, incarnation: str)
         at += size
         expected = {"format": 1, "dim": dim, "m": m, "ef_construction": ef_construction, "incarnation": incarnation}
         wrong = {k: header.get(k) for k, v in expected.items() if header.get(k) != v}
+        if header.get("precision", FLOAT32) != precision:
+            wrong["precision"] = header.get("precision", FLOAT32)
         if wrong:
             raise ValueError(f"saved graph doesn't fit this index: {wrong}")
         nodes = header["nodes"]
@@ -151,7 +215,10 @@ def decode_graph(blob, dim: int, m: int, ef_construction: int, incarnation: str)
         graph = faiss.deserialize_index(np.frombuffer(view[at:], dtype=np.uint8))
     except (struct.error, json.JSONDecodeError, KeyError, TypeError, RuntimeError) as e:
         raise ValueError(f"saved graph is damaged: {e}") from None
-    if not isinstance(graph, faiss.IndexHNSWFlat) or graph.ntotal != nodes or graph.d != dim:
+    want = faiss.IndexHNSWFlat if precision == FLOAT32 else faiss.IndexHNSWSQ
+    if not isinstance(graph, want) or graph.ntotal != nodes or graph.d != dim or (
+        precision != FLOAT32 and _kind_of(faiss.downcast_index(graph.storage)) != precision
+    ):
         raise ValueError("saved graph is damaged: its index doesn't match its header")
     return graph, labels, alive
 
@@ -163,14 +230,31 @@ def _hits(distances: np.ndarray, labels: np.ndarray) -> tuple[list[float], list[
 
 
 class FlatVectors:
-    """Exact search: FAISS's flat L2 index, keyed by label."""
+    """Exact search: FAISS's flat L2 index, keyed by label. With `precision`
+    "float16" or "int8", every query is still compared with every vector,
+    but with their compressed form (int8: once there are
+    INT8_TRAIN_VECTORS of them to learn its ranges from; float32 till then)."""
 
     mode = EXACT
     extra_bytes_per_vector = 0
 
-    def __init__(self, dim: int):
+    def __init__(self, dim: int, precision: str = FLOAT32):
+        if precision not in PRECISIONS:
+            raise ValueError(f"precision must be one of {list(PRECISIONS)}")
         self.dim = dim
-        self._index = faiss.IndexIDMap2(faiss.IndexFlatL2(dim))
+        self.kind = precision
+        inner = _quantizer(dim, FLOAT16) if precision == FLOAT16 else faiss.IndexFlatL2(dim)
+        self._index = faiss.IndexIDMap2(inner)
+        self._untrained = precision == INT8  # float32 until there are enough vectors to learn int8's ranges
+
+    @property
+    def lossless(self) -> bool:
+        """Whether `get` returns exactly the vectors added."""
+        return self.kind == FLOAT32
+
+    @property
+    def bytes_per_vector(self) -> int:
+        return bytes_per_vector(self.dim, self.kind)
 
     @property
     def ntotal(self) -> int:
@@ -178,13 +262,25 @@ class FlatVectors:
 
     def add(self, vectors: np.ndarray, labels: np.ndarray) -> None:
         self._index.add_with_ids(vectors, labels)
+        if self._untrained and self._index.ntotal >= INT8_TRAIN_VECTORS:
+            self._compress()
+
+    def _compress(self) -> None:
+        """Re-hold the float32 vectors as int8, learning the ranges from them."""
+        ids = faiss.vector_to_array(self._index.id_map).copy()
+        floats = self._index.index.reconstruct_n(0, self._index.ntotal)
+        index = faiss.IndexIDMap2(_quantizer(self.dim, INT8, floats))
+        index.add_with_ids(floats, ids)
+        self._index = index
+        self._untrained = False
 
     def remove(self, labels: np.ndarray) -> None:
         if len(labels):
             self._index.remove_ids(labels)
 
     def get(self, labels: np.ndarray) -> np.ndarray:
-        """The stored vectors of `labels` (all present), as a new (n, dim) array."""
+        """The stored vectors of `labels` (all present), as a new (n, dim)
+        array: decompressed, so not exactly the ones added unless `lossless`."""
         return self._index.reconstruct_batch(labels)
 
     def search(self, q: np.ndarray, k: int, allowed=None, exact: bool = False):
@@ -226,6 +322,11 @@ class HnswVectors:
     it, and the graph's own storage (the same rows, in the same order)
     replaces the flat array, so the vectors are held once. A build that
     finds the array replaced meanwhile (by compaction) is thrown away.
+
+    With `precision` "float16" or "int8", the graph holds its vectors
+    compressed (int8's ranges learnt from the vectors it's built from).
+    Until it's built they're held as float32, so compression starts with
+    the graph.
     """
 
     mode = APPROXIMATE
@@ -240,6 +341,7 @@ class HnswVectors:
         builder=None,
         build_threads: int = 1,
         build: bool = True,
+        precision: str = FLOAT32,
     ):
         """`builder` (an Executor) runs graph builds in the background, taking
         `lock` to install the result; None builds inline, under the
@@ -247,12 +349,16 @@ class HnswVectors:
         search is exact (for short-lived processes such as the CLI)."""
         if builder is not None and lock is None:
             raise ValueError("a background graph builder needs the caller's lock")
+        if precision not in PRECISIONS:
+            raise ValueError(f"precision must be one of {list(PRECISIONS)}")
+        self.kind = precision
         self.dim = dim
         self.m, self.ef_construction, self.ef_search = m, ef_construction, ef_search
         self._lock = lock or threading.Lock()
         self._builder = builder
         self._build_threads = build_threads
-        self._flat = faiss.IndexFlatL2(dim)  # rows; the graph's storage once there is one
+        # The rows: float32, or once there's a graph, its storage (compressed, if so chosen).
+        self._flat = faiss.IndexFlatL2(dim)
         self._graph = None
         self._labels = np.empty(0, dtype=np.int64)
         self._alive = np.empty(0, dtype=bool)
@@ -274,6 +380,15 @@ class HnswVectors:
         return int(self.m * 2 * 4 * 1.2) + 16 + 100
 
     @property
+    def lossless(self) -> bool:
+        """Whether `get` returns exactly the vectors added."""
+        return self.kind == FLOAT32
+
+    @property
+    def bytes_per_vector(self) -> int:
+        return bytes_per_vector(self.dim, self.kind)
+
+    @property
     def ntotal(self) -> int:
         return len(self._row_of)
 
@@ -281,11 +396,17 @@ class HnswVectors:
     def has_graph(self) -> bool:
         return self._graph is not None
 
-    def _view(self) -> np.ndarray:
-        """The rows, as a (rows, dim) float32 array without copying."""
+    def _floats(self, which=None) -> np.ndarray:
+        """Rows `which` (default: all), as a new float32 array (decompressed)."""
         if self._rows == 0:
             return np.empty((0, self.dim), dtype=np.float32)
-        return faiss.rev_swig_ptr(self._flat.get_xb(), self._rows * self.dim).reshape(self._rows, self.dim)
+        return _decode(self._flat, self._rows, which)
+
+    def _ranges(self):
+        """int8's learnt ranges (FAISS's trained vector), if the rows are int8 already."""
+        if self.kind == INT8 and not isinstance(self._flat, faiss.IndexFlatL2):
+            return faiss.vector_to_array(self._flat.sq.trained).copy()
+        return None
 
     def add(self, vectors: np.ndarray, labels: np.ndarray) -> None:
         n = len(labels)
@@ -321,7 +442,7 @@ class HnswVectors:
     def get(self, labels: np.ndarray) -> np.ndarray:
         """The stored vectors of `labels` (all present), as a new (n, dim) array."""
         rows = np.fromiter(map(self._row_of.__getitem__, labels.tolist()), np.int64, len(labels))
-        return np.array(self._view()[rows])
+        return self._floats(rows)
 
     def remove(self, labels: np.ndarray) -> None:
         for label in labels.tolist():
@@ -335,9 +456,14 @@ class HnswVectors:
     def _compact(self) -> None:
         """Copy the live rows into a fresh array; the graph is rebuilt."""
         rows = np.flatnonzero(self._alive[: self._rows])
-        vectors = np.ascontiguousarray(self._view()[rows])
+        vectors = self._floats(rows)
         labels = self._labels[rows].copy()
-        self._flat = faiss.IndexFlatL2(self.dim)
+        if isinstance(self._flat, faiss.IndexFlatL2):
+            self._flat = faiss.IndexFlatL2(self.dim)
+        else:  # stay compressed, with the same ranges: decoding and encoding again gives the same codes
+            flat = faiss.clone_index(self._flat)
+            flat.reset()
+            self._flat = flat
         self._flat.add(vectors)
         self._graph = None
         self._labels = labels
@@ -353,19 +479,38 @@ class HnswVectors:
             return
         self._building = True
         generation, rows = self._generation, self._rows
-        vectors = np.array(self._view())  # a copy: the build runs without the lock
+        vectors = self._floats()  # a copy: the build runs without the lock
+        ranges = self._ranges()
         if self._builder is None:
-            self._install(generation, rows, self._build_graph(vectors))
+            self._install(generation, rows, self._build_graph(vectors, ranges))
             return
         try:
-            self._builder.submit(self._build_in_background, generation, rows, vectors)
+            self._builder.submit(self._build_in_background, generation, rows, vectors, ranges)
         except RuntimeError:  # the pool is shut down (interpreter exiting): stay exact
             self._building = False
 
-    def _build_graph(self, vectors: np.ndarray):
+    def _new_graph(self, vectors: np.ndarray, ranges=None):
+        """An empty graph holding vectors as `kind`. int8 takes `ranges` (see
+        `_ranges`), or learns them from `vectors`."""
+        if self.kind == FLOAT32:
+            return faiss.IndexHNSWFlat(self.dim, self.m)
+        qt = faiss.ScalarQuantizer.QT_fp16 if self.kind == FLOAT16 else faiss.ScalarQuantizer.QT_8bit
+        graph = faiss.IndexHNSWSQ(self.dim, qt, self.m)
+        storage = faiss.downcast_index(graph.storage)
+        if self.kind == INT8:
+            storage.sq.rangestat = faiss.ScalarQuantizer.RS_minmax
+            storage.sq.rangestat_arg = INT8_RANGE_MARGIN
+            if ranges is not None:
+                faiss.copy_array_to_vector(ranges, storage.sq.trained)
+                storage.is_trained = graph.is_trained = True
+                return graph
+        graph.train(vectors)
+        return graph
+
+    def _build_graph(self, vectors: np.ndarray, ranges=None):
         started = time.perf_counter()
         try:
-            graph = faiss.IndexHNSWFlat(self.dim, self.m)
+            graph = self._new_graph(vectors, ranges)
             graph.hnsw.efConstruction = self.ef_construction
             graph.hnsw.efSearch = self.ef_search
             self._with_threads(self._build_threads, graph.add, vectors)
@@ -390,9 +535,9 @@ class HnswVectors:
         finally:
             faiss.omp_set_num_threads(1)
 
-    def _build_in_background(self, generation: int, rows: int, vectors: np.ndarray) -> None:
+    def _build_in_background(self, generation: int, rows: int, vectors: np.ndarray, ranges=None) -> None:
         try:
-            graph = self._build_graph(vectors)
+            graph = self._build_graph(vectors, ranges)
         except Exception:
             # Nobody reads the future: log it, and let the next write retry.
             logger.warning("building an HNSW graph failed; searches stay exact until a later write retries it",
@@ -410,7 +555,7 @@ class HnswVectors:
             self._maybe_build()  # compacted meanwhile: build again from the new rows
             return
         if self._rows > rows:
-            graph.add(np.ascontiguousarray(self._view()[rows:]))
+            graph.add(self._floats(np.arange(rows, self._rows)))
         self._graph = graph
         self._flat = faiss.downcast_index(graph.storage)
         self.graph_builds += 1
@@ -444,9 +589,20 @@ class HnswVectors:
         """
         if self._rows or self._closed:
             return None
-        graph, saved_labels, saved_alive = decode_graph(blob, self.dim, self.m, self.ef_construction, incarnation)
-        storage = faiss.rev_swig_ptr(faiss.downcast_index(graph.storage).get_xb(), graph.ntotal * self.dim)
-        storage = storage.reshape(graph.ntotal, self.dim)
+        graph, saved_labels, saved_alive = decode_graph(blob, self.dim, self.m, self.ef_construction, incarnation,
+                                                        self.kind)
+        storage_index = faiss.downcast_index(graph.storage)
+        if self.kind == FLOAT32:
+            storage = faiss.rev_swig_ptr(storage_index.get_xb(), graph.ntotal * self.dim)
+            storage = storage.reshape(graph.ntotal, self.dim)
+
+            def held(vecs):
+                return vecs
+        else:  # compare codes: a node is reused if it holds what the vector compresses to
+            storage = _codes(storage_index, graph.ntotal)
+
+            def held(vecs):
+                return storage_index.sa_encode(np.ascontiguousarray(vecs))
         live_rows = np.flatnonzero(saved_alive)
         node_of = dict(zip(saved_labels[live_rows].tolist(), live_rows.tolist()))
         nodes = np.fromiter(map(node_of.get, labels.tolist(), itertools.repeat(-1)), np.int64, len(labels))
@@ -454,7 +610,7 @@ class HnswVectors:
         idx = np.flatnonzero(same)
         for lo in range(0, len(idx), 65536):  # compare in slices: no full-size copy
             part = idx[lo: lo + 65536]
-            same[part] = (storage[nodes[part]] == vectors[part]).all(axis=1)
+            same[part] = (storage[nodes[part]] == held(vectors[part])).all(axis=1)
         new = np.flatnonzero(~same)
         if len(new) > REUSE_MAX_NEW_FRACTION * len(labels):
             return None
@@ -511,7 +667,7 @@ class HnswVectors:
     def _exact(self, q: np.ndarray, k: int, rows: np.ndarray | None):
         if rows is not None and len(rows) <= EXACT_FILTER_ROWS:
             # Few rows: copy just those and compare against them.
-            distances, found = faiss.knn(q, np.ascontiguousarray(self._view()[rows]), k)
+            distances, found = faiss.knn(q, self._floats(rows), k)
             found = found[0]
             keep = found != -1
             return self._labelled(distances[0][keep], rows[found[keep]])

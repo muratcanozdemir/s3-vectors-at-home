@@ -119,6 +119,8 @@ def cmd_status(args):
     print(f"Documents: {stats['documents']} ({stats['vectors']} vectors)")
     if stats["search"] == "approximate":
         print(f"Search: approximate (graph {'ready' if stats['graph_ready'] else 'building; searching exactly meanwhile'})")
+    if stats["precision"] != "float32":
+        print(f"Precision: {stats['precision']} in memory")
     print(f"Segments: {stats['segments']} ({stats['bytes']:,} bytes)")
     print(f"Embedding model: {store.embedding_model_name(args.index)}")
 
@@ -129,9 +131,10 @@ def cmd_indexes_list(_args):
 
 
 def cmd_indexes_create(args):
-    search = None
+    search = {"mode": "exact", "precision": args.precision}
     if args.approximate:
-        search = {"mode": "approximate", "m": args.m, "ef_construction": args.ef_construction, "ef_search": args.ef_search}
+        search = {"mode": "approximate", "m": args.m, "ef_construction": args.ef_construction, "ef_search": args.ef_search,
+                  "precision": args.precision}
     elif any(v is not None for v in (args.m, args.ef_construction, args.ef_search)):
         raise ValueError("--m, --ef-construction and --ef-search need --approximate")
     get_store().create_index(args.name, search=search, model=args.model)
@@ -235,6 +238,8 @@ def main():
     c.add_argument("--m", type=int, help="HNSW links per vector (4-128, default 32)")
     c.add_argument("--ef-construction", type=int, help="HNSW build-time candidate list (8-1024, default 64)")
     c.add_argument("--ef-search", type=int, help="HNSW search-time candidate list (8-4096, default 64)")
+    c.add_argument("--precision", choices=["float32", "float16", "int8"], default="float32",
+                   help="how vectors are held in memory: float32 (default), float16 (half), int8 (a quarter)")
     c.set_defaults(func=cmd_indexes_create)
     dl = ixs.add_parser("delete", help="Delete an index and all its documents")
     dl.add_argument("name")
