@@ -60,7 +60,8 @@ def cmd_search(args):
     flt = _json_arg(args.filter, "filter") if args.filter else None
     store = get_store()
     how = {"index": args.index, "filter": flt, "exact": args.exact, "mode": args.mode, "rerank": args.rerank,
-           "min_score": args.min_score, "offset": args.offset}
+           "min_score": args.min_score, "offset": args.offset, "like": args.like, "group_by": args.group_by,
+           "group_size": args.group_size, "diversify": args.diversify or False}
     if args.passages:
         for r in store.search_with_scores(args.query, args.top_k, passages=True, **how):
             print(f"{r['score']:.4f}  {r['doc_id']}  [{r['span'][0]}:{r['span'][1]}]")
@@ -248,7 +249,8 @@ def build_parser() -> argparse.ArgumentParser:
     bup.set_defaults(func=cmd_bulk_upload)
 
     s = subp.add_parser("search", parents=[index_opt], help="Search for docs by text query")
-    s.add_argument("--query", required=True)
+    s.add_argument("--query", help="what to search for (may be left out with --like)")
+    s.add_argument("--like", metavar="DOC_ID", help="find documents like this one (with --query: like it, about that)")
     s.add_argument("--top-k", type=int, default=5)
     s.add_argument("--filter", help='metadata filter as JSON, e.g. \'{"lang": "en"}\'')
     s.add_argument("--scores", action="store_true", help="Print one 'score  doc_id' line per match")
@@ -259,6 +261,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--rerank", action="store_true", help="Re-order the best 50 matches with a cross-encoder")
     s.add_argument("--min-score", type=float, help="Leave out matches scoring below this")
     s.add_argument("--offset", type=int, default=0, help="Skip this many of the best matches first (paging)")
+    s.add_argument("--group-by", metavar="FIELD", help="Keep at most --group-size matches per value of this metadata key")
+    s.add_argument("--group-size", type=int, default=1, help="With --group-by: matches per value (default 1)")
+    s.add_argument("--diversify", type=float, nargs="?", const=0.5, metavar="WEIGHT",
+                   help="Re-order so near-duplicates sink (MMR); WEIGHT 0-1, how much diversity counts (default 0.5)")
     s.set_defaults(func=cmd_search)
 
     fc = subp.add_parser("facets", parents=[index_opt], help="Count the most common values of metadata fields")

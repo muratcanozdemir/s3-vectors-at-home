@@ -192,6 +192,62 @@ curl -sf -X POST localhost:8000/indexes/papers/search -H 'content-type: applicat
 - **Language:** the model is trained on English.
 - **The model** is downloaded on first use, about 90 MB. The Docker image doesn't include it: build with `--build-arg S3VAH_EXTRA_MODELS=ms-marco-MiniLM-L6-v2`. Without it, a re-ranked search is a 503 that says so. `GET /models` lists it under `rerankers`.
 
+## Similar documents, grouping and diversity
+
+Three search options shape which documents come back. Each works in every route that searches, batches included. The examples use a small index of support notes:
+
+```bash
+curl -sf -X POST localhost:8000/indexes -H 'content-type: application/json' -d '{"name": "notes"}' > /dev/null
+curl -sf -X POST localhost:8000/indexes/notes/upload/bulk -H 'content-type: application/json' -d '{"docs": [
+  {"doc_id": "manual-1", "text": "To reset the router, hold its reset button for ten seconds.", "metadata": {"source": "manual"}},
+  {"doc_id": "manual-2", "text": "Hold the reset button on the router for ten seconds to reset it.", "metadata": {"source": "manual"}},
+  {"doc_id": "manual-3", "text": "After a reset, the router admin password is printed on its label.", "metadata": {"source": "manual"}},
+  {"doc_id": "faq-1", "text": "If the router keeps dropping the connection, restarting it often helps.", "metadata": {"source": "faq"}},
+  {"doc_id": "blog-1", "text": "How we rebuilt our office network over one weekend.", "metadata": {"source": "blog"}}]}' \
+  | jq -e '.count == 5'
+```
+
+**Documents like one you have.** `"like": DOC_ID` searches with that document's stored vector instead of a query. Use it for "related articles" or to find near-duplicates. Nothing is embedded, and the document itself isn't among the results.
+
+```bash
+curl -sf -X POST localhost:8000/indexes/notes/search -H 'content-type: application/json' \
+  -d '{"like": "manual-1", "top_k": 2}' | jq -e '.matches == ["manual-2", "manual-3"]'
+```
+
+- **With a query too,** the search is for documents like that one *and* about the query: it searches with the sum of the two vectors. Hybrid search needs a `query`, for its keyword half. Keyword search and re-ranking can't use `like` alone.
+- **A long document** that was split into chunks is searched by the mean of its chunks' vectors.
+- **On a [compressed index](operations.md#compressed-vectors)** the stored vector is the float16 or int8 one, close to the original.
+- **Errors:** a `doc_id` that isn't in the index is a 400.
+
+**One result per source.** `"group_by": KEY` keeps at most `group_size` (default 1, up to 100) matches per value of a metadata key, the best ones. When long files are uploaded as many chunks, `group_by` on their file name stops one file from filling every result.
+
+```bash
+curl -sf -X POST localhost:8000/indexes/notes/search -H 'content-type: application/json' \
+  -d '{"query": "how do I reset the router", "top_k": 3, "group_by": "source"}' \
+  | jq -e '.matches == ["manual-1", "faq-1", "blog-1"]'
+```
+
+- **Values:** documents without the key are each a group of their own. A list value is one value, the whole list.
+- **Fewer results:** the search looks through up to 10,000 of the best matches for enough groups. If it finds fewer than `top_k`, fewer come back.
+- **Order:** results stay best first. `offset` pages through the grouped results.
+
+**Fewer near-duplicates.** `"diversify": true` re-orders the matches with [Maximal Marginal Relevance](https://www.cs.cmu.edu/~jgc/publication/The_Use_MMR_Diversity_Based_LTMIR_1998.pdf). Each next result is the one that best balances its score against how similar it is to the results already picked, so a match that repeats an earlier one sinks.
+
+```bash
+curl -sf -X POST localhost:8000/indexes/notes/search -H 'content-type: application/json' \
+  -d '{"query": "how do I reset the router", "top_k": 3, "diversify": true}' \
+  | jq -e '.matches[0] == "manual-1" and (.matches | index("manual-2")) == null'
+```
+
+- **The weight:** instead of `true` (0.5), give a number from 0 (by score only) to 1 (by diversity only).
+- **Scores:** they don't change, so the results aren't in score order.
+- **Candidates:** it picks among at least the best 100 matches, or 3 × (`offset` + `top_k`) if that's more, up to 2,000.
+- **Order of steps:** grouping comes first, then re-ranking, then diversifying, so `rerank` and `diversify` together diversify by the reranker's scores. Diversity is measured by the matched chunks' stored vectors, in every mode.
+
+```bash
+curl -sf -X DELETE localhost:8000/indexes/notes
+```
+
 ## Aliases and reindexing
 
 An alias is a second name for an index. Every route that takes an index takes an alias, and works on the index it points to. Moving an alias to another index is atomic. Clients that use the alias go on working while you rebuild an index under a new model or new settings, then switch over at once.
@@ -410,7 +466,7 @@ Errors come back as `{"detail": ...}` with these status codes:
 
 | Status | When |
 |---|---|
-| 400 | invalid input: a bad `doc_id`, metadata or filter (`{"detail": "unknown operator '$regex' for 'year'"}`); a bad index name; deleting `default`; an expiry not in the future |
+| 400 | invalid input: a bad `doc_id`, metadata or filter (`{"detail": "unknown operator '$regex' for 'year'"}`); a bad index name; deleting `default`; an expiry not in the future; a search with neither `query` nor `like`, or `like` naming a missing document |
 | 404 | an unknown index, alias or document |
 | 409 | creating an index that already exists; a name taken by an index or an alias; deleting an index that aliases point to |
 | 422 | a malformed body or a parameter out of range, such as `top_k: 0` (FastAPI's validation format) |

@@ -73,6 +73,16 @@ SEARCH_MODES = ("vector", "keyword", "hybrid")
 EXPIRES_KEY = "$expires_at"
 MAX_FACET_FIELDS = 20
 MAX_FACET_VALUES = 1000
+# Grouping (`group_by`): at most this many matches per value, found among at
+# most GROUP_SCAN_LIMIT of the best matches.
+MAX_GROUP_SIZE = 100
+GROUP_SCAN_LIMIT = 10_000
+# Diversifying (MMR, `diversify`): `true` weighs diversity this much (0..1),
+# picking among at least DIVERSIFY_CANDIDATES of the best matches (3 x the
+# results wanted, if more, up to DIVERSIFY_MAX_CANDIDATES).
+DEFAULT_DIVERSITY = 0.5
+DIVERSIFY_CANDIDATES = 100
+DIVERSIFY_MAX_CANDIDATES = 2 * MAX_TOP_K
 # Index names: 1-63 of [a-z0-9-], not starting or ending with "-".
 _INDEX_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
@@ -643,6 +653,24 @@ class _IndexState:
             self.apply(gone)
             metrics.expired_documents.inc(len(gone))
         return len(gone)
+
+    def like_vector(self, doc_id: str) -> np.ndarray:
+        """The vector to search with for documents like `doc_id`: its
+        stored vector, or the mean of its chunks' (unit length)."""
+        key = self.by_id.get(doc_id)
+        if key is None:
+            raise ValueError(f"like: there's no document {doc_id!r} in this index")
+        labels = np.array([key, *self.docs[key].get("labels", ())], dtype="int64")
+        v = self.vectors.get(labels).mean(axis=0)
+        norm = float(np.linalg.norm(v))
+        return (v / norm if norm else v).astype(np.float32)
+
+    def chunk_vectors(self, found: list[tuple[dict, int]]) -> np.ndarray:
+        """The stored vectors of [(doc, chunk)], one row each."""
+        labels = [self.by_id[doc["doc_id"]] if chunk == 0 else doc["labels"][chunk - 1] for doc, chunk in found]
+        if not labels:
+            return np.empty((0, self.dim), dtype=np.float32)
+        return self.vectors.get(np.array(labels, dtype="int64"))
 
     def filter_index(self) -> FilterIndex:
         if self.filters is None:
@@ -2571,26 +2599,14 @@ class VectorStore:
             return len(doc_ids)
         raise IndexWriteConflictError("the matching documents kept changing; retry the delete")
 
-    def search(
-        self,
-        query: str,
-        top_k: int = 5,
-        index: str = DEFAULT_INDEX,
-        filter: dict | None = None,
-        exact: bool = False,
-        mode: str = "vector",
-        rerank: bool | str = False,
-        min_score: float | None = None,
-        offset: int = 0,
-    ) -> list[str]:
-        """doc_ids of the top_k best matching documents, best first."""
-        return [r["doc_id"] for r in self.search_with_scores(query, top_k, index=index, filter=filter, exact=exact,
-                                                              mode=mode, rerank=rerank, min_score=min_score,
-                                                              offset=offset)]
+    def search(self, query: str | None, top_k: int = 5, index: str = DEFAULT_INDEX, **options) -> list[str]:
+        """doc_ids of the top_k best matching documents, best first (see
+        `search_with_scores` for the options)."""
+        return [r["doc_id"] for r in self.search_with_scores(query, top_k, index=index, **options)]
 
     def search_with_scores(
         self,
-        query: str,
+        query: str | None,
         top_k: int = 5,
         index: str = DEFAULT_INDEX,
         filter: dict | None = None,
@@ -2600,6 +2616,10 @@ class VectorStore:
         rerank: bool | str = False,
         min_score: float | None = None,
         offset: int = 0,
+        like: str | None = None,
+        group_by: str | None = None,
+        group_size: int = 1,
+        diversify: bool | float = False,
     ) -> list[dict]:
         """Top_k matches as [{"doc_id", "score", "metadata"}], best first.
 
@@ -2625,12 +2645,32 @@ class VectorStore:
           similarity) if the vector search found the document, "keyword"
           (BM25) if it shares words with the query.
 
+        `like` (a doc_id) searches for documents like that one, by its
+        stored vector (a chunked document's: the mean of its chunks'), with
+        no embedding; it isn't among the results. With a `query` too, the
+        vector searched with is their sum (normalised): like this document,
+        about that. `query` may be None only with `like`, in vector mode.
+
         `rerank` (True, or a reranker's name; see vectorstore.rerank)
         re-orders the best S3VAH_RERANK_CANDIDATES matches (default 50; or top_k, if more)
         with a cross-encoder, reading the query and each match's passage
         together. `score` is then its relevance (0..1), and "scores" also
         has the score the match was found with, under the mode's name
         ("vector", "keyword" or "fused"), and "rerank".
+
+        `group_by` (a metadata key) keeps at most `group_size` matches
+        (default 1) per value of that key, the best ones: say, one chunk per
+        source file. Documents without the key are each a group of their
+        own. Up to GROUP_SCAN_LIMIT of the best matches are looked at, so
+        fewer than top_k can come back.
+
+        `diversify` (True, or a weight from 0 to 1; True is
+        DEFAULT_DIVERSITY) re-orders the matches with Maximal Marginal
+        Relevance: each next result is the one best balancing its score
+        against how similar its vector is to the results before it, so
+        near-duplicates sink. It picks among at least DIVERSIFY_CANDIDATES
+        of the best matches, and doesn't change the scores, so the results
+        aren't sorted by score. Runs after grouping and re-ranking.
 
         `filter` (see vectorstore.filters) restricts the search to documents
         whose metadata matches. A long document is split into chunks, and
@@ -2646,49 +2686,22 @@ class VectorStore:
             validate_filter(filter)
         return self.search_many([{"query": query, "top_k": top_k, "filter": filter, "passages": passages,
                                    "exact": exact, "mode": mode, "rerank": rerank, "min_score": min_score,
-                                   "offset": offset}], index=index)[0]
+                                   "offset": offset, "like": like, "group_by": group_by, "group_size": group_size,
+                                   "diversify": diversify}], index=index)[0]
 
     def search_many(self, queries: list[dict], index: str = DEFAULT_INDEX) -> list[list[dict]]:
         """Several searches of one index at once: each of `queries` is
         {"query", and optionally "top_k", "filter", "passages", "exact",
-        "mode", "rerank", "min_score", "offset"}, as `search_with_scores` takes them. Returns each
-        one's results, in order. Faster than one by one: the queries are
-        embedded in one call. Everything is validated first, so one bad
-        query fails them all."""
+        "mode", "rerank", "min_score", "offset", "like", "group_by",
+        "group_size", "diversify"}, as `search_with_scores` takes them.
+        Returns each one's results, in order. Faster than one by one: the
+        queries are embedded in one call. Everything is validated first, so
+        one bad query fails them all."""
         index = self._resolve(index)
         if not 1 <= len(queries) <= MAX_BATCH_QUERIES:
             raise ValueError(f"a batch takes 1 to {MAX_BATCH_QUERIES} queries")
-        reqs = []
-        for i, q in enumerate(queries):
-            text, top_k, mode = q.get("query"), q.get("top_k", 5), q.get("mode") or "vector"
-            if not isinstance(text, str):
-                raise ValueError(f"query {i}: query must be a string")  # noqa: TRY004 -- API maps ValueError to 400
-            require_unicode(text, f"query {i}")
-            if isinstance(top_k, bool) or not isinstance(top_k, int) or not 1 <= top_k <= MAX_TOP_K:
-                raise ValueError(f"top_k must be between 1 and {MAX_TOP_K}")
-            if mode not in SEARCH_MODES:
-                raise ValueError(f"query {i}: mode must be one of {list(SEARCH_MODES)}")
-            if q.get("filter"):
-                validate_filter(q["filter"])
-            rerank = q.get("rerank") or None
-            if rerank is True:
-                rerank = DEFAULT_RERANKER
-            elif rerank is not None:
-                if not isinstance(rerank, str):
-                    raise ValueError(f"query {i}: rerank must be true, false or a reranker's name")
-                reranker_spec(rerank)
-            offset, min_score = q.get("offset") or 0, q.get("min_score")
-            if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
-                raise ValueError(f"query {i}: offset must be a whole number, 0 or more")
-            if offset + top_k > MAX_TOP_K:
-                raise ValueError(f"query {i}: offset + top_k must be at most {MAX_TOP_K}")
-            if min_score is not None and (isinstance(min_score, bool) or not isinstance(min_score, (int, float))
-                                          or not math.isfinite(min_score)):
-                raise ValueError(f"query {i}: min_score must be a number")
-            reqs.append({"text": text, "top_k": top_k, "filter": q.get("filter") or None,
-                         "passages": bool(q.get("passages")), "exact": bool(q.get("exact")), "mode": mode,
-                         "rerank": rerank, "offset": offset, "min_score": min_score})
-        embedded = [i for i, r in enumerate(reqs) if r["mode"] != "keyword"]
+        reqs = [_search_request(i, q) for i, q in enumerate(queries)]
+        embedded = [i for i, r in enumerate(reqs) if r["mode"] != "keyword" and r["text"] is not None]
         model = self._index_model(index)
 
         def embed(model):
@@ -2705,45 +2718,87 @@ class VectorStore:
             state = self._ensure(index).state
             if embedded and state.model != model:
                 raise IndexWriteConflictError(f"index {index!r} keeps being re-created; retry the search")
-            out = []
-            for i, r in enumerate(reqs):
-                mode = r["mode"]
-                wanted = r["offset"] + r["top_k"]
-                k = max(wanted, self._rerank_candidates) if r["rerank"] else wanted
-                if mode == "vector":
-                    found = [(doc, chunk, {"distance": d}) for d, doc, chunk in
-                             state.search(vectors[i][None, :], k, r["filter"], r["exact"])]
-                else:
-                    found = state.ranked(vectors[i][None, :] if mode == "hybrid" else None, [(None, r["text"])], k,
-                                         r["filter"], r["exact"])
-                hits = []
-                for doc, chunk, scores in found:
-                    hit = {"doc_id": doc["doc_id"], "score": _text_score(mode, scores),
-                           "metadata": _copy_metadata(doc["metadata"])}
-                    if mode == "hybrid":
-                        hit["scores"] = {}
-                        if scores["distance"] is not None:
-                            hit["scores"]["vector"] = float(1.0 - scores["distance"] / 2.0)
-                        if scores["text"] is not None:
-                            hit["scores"]["keyword"] = float(scores["text"])
-                    if r["passages"] or r["rerank"]:
-                        start, end = doc["spans"][chunk] if "spans" in doc else (0, len(doc["text"]))
-                        hit["passage"] = doc["text"][start:end]
-                        hit["span"] = [start, end]
-                    hits.append(hit)
-                out.append(hits)
+            out = [self._candidates(state, r, vectors.get(i)) for i, r in enumerate(reqs)]
         # Re-ranking reads every candidate with the query: tens of
         # milliseconds, so outside the lock.
         for r, hits in zip(reqs, out):
+            wanted = r["offset"] + r["top_k"]
             if r["rerank"]:
-                hits[:] = self._rerank(r["rerank"], r["text"], hits, r["mode"], r["offset"] + r["top_k"])
+                hits[:] = self._rerank(r["rerank"], r["text"], hits, r["mode"],
+                                       len(hits) if r["diversity"] else wanted)
+            if r["diversity"]:
+                hits[:] = _diversified(hits, wanted, r["diversity"])
             del hits[: r["offset"]]
+            del hits[r["top_k"]:]
             if r["min_score"] is not None:
                 hits[:] = [h for h in hits if h["score"] >= r["min_score"]]
-            if r["rerank"] and not r["passages"]:
-                for hit in hits:
+            for hit in hits:
+                hit.pop("_vector", None)
+                if r["rerank"] and not r["passages"]:
                     del hit["passage"], hit["span"]
         return out
+
+    def _candidates(self, state: "_IndexState", r: dict, qv: np.ndarray | None) -> list[dict]:
+        """One validated search request's matches (see `search_many`), best
+        first: as many as re-ranking, grouping and diversifying need, grouped
+        already. Under the lock."""
+        mode = r["mode"]
+        if r["like"] is not None:
+            lv = state.like_vector(r["like"])
+            if qv is not None:
+                both = qv + lv
+                norm = float(np.linalg.norm(both))
+                lv = (both / norm).astype(np.float32) if norm else lv
+            qv = lv
+        need = r["offset"] + r["top_k"]
+        if r["diversity"]:
+            need = min(max(need, 3 * need, DIVERSIFY_CANDIDATES), max(need, DIVERSIFY_MAX_CANDIDATES))
+        if r["rerank"]:
+            need = max(need, self._rerank_candidates)
+        extra = 1 if r["like"] is not None else 0  # the like document itself, left out
+
+        def find(k: int) -> tuple[list, bool]:
+            if mode == "vector":
+                found = [(doc, chunk, {"distance": d}) for d, doc, chunk in
+                         state.search(qv[None, :], k + extra, r["filter"], r["exact"])]
+            else:
+                found = state.ranked(qv[None, :] if mode == "hybrid" else None, [(None, r["text"])], k + extra,
+                                     r["filter"], r["exact"])
+            exhausted = len(found) < k + extra
+            if extra:
+                found = [f for f in found if f[0]["doc_id"] != r["like"]][:k]
+            return found, exhausted
+
+        if r["group_by"] is None:
+            found, _ = find(need)
+        else:
+            k = min(4 * need, GROUP_SCAN_LIMIT)
+            while True:
+                found, exhausted = find(k)
+                found = _grouped(found, r["group_by"], r["group_size"])
+                if len(found) >= need or exhausted or k >= GROUP_SCAN_LIMIT:
+                    break
+                k = min(2 * k, GROUP_SCAN_LIMIT)
+            del found[need:]
+        vecs = state.chunk_vectors([(doc, chunk) for doc, chunk, _ in found]) if r["diversity"] else None
+        hits = []
+        for n, (doc, chunk, scores) in enumerate(found):
+            hit = {"doc_id": doc["doc_id"], "score": _text_score(mode, scores),
+                   "metadata": _copy_metadata(doc["metadata"])}
+            if mode == "hybrid":
+                hit["scores"] = {}
+                if scores["distance"] is not None:
+                    hit["scores"]["vector"] = float(1.0 - scores["distance"] / 2.0)
+                if scores["text"] is not None:
+                    hit["scores"]["keyword"] = float(scores["text"])
+            if r["passages"] or r["rerank"]:
+                start, end = doc["spans"][chunk] if "spans" in doc else (0, len(doc["text"]))
+                hit["passage"] = doc["text"][start:end]
+                hit["span"] = [start, end]
+            if vecs is not None:
+                hit["_vector"] = vecs[n]
+            hits.append(hit)
+        return hits
 
     def _rerank(self, name: str, query: str, hits: list[dict], mode: str, top_k: int) -> list[dict]:
         if not hits:
@@ -2886,6 +2941,106 @@ def _collision(state: "_IndexState", doc_id: str, label: int) -> str | None:
     if doc is None and label in state.owner:
         doc = state.docs[state.owner[label][0]]
     return None if doc is None or doc["doc_id"] == doc_id else doc["doc_id"]
+
+
+def _search_request(i: int, q: dict) -> dict:
+    """Search request `q` (the i-th of a batch; see VectorStore.search_many),
+    validated, with every option filled in."""
+    text, top_k, mode, like = q.get("query"), q.get("top_k", 5), q.get("mode") or "vector", q.get("like")
+    if text is not None:
+        if not isinstance(text, str):
+            raise ValueError(f"query {i}: query must be a string")
+        require_unicode(text, f"query {i}")
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or not 1 <= top_k <= MAX_TOP_K:
+        raise ValueError(f"top_k must be between 1 and {MAX_TOP_K}")
+    if mode not in SEARCH_MODES:
+        raise ValueError(f"query {i}: mode must be one of {list(SEARCH_MODES)}")
+    if like is not None:
+        if not isinstance(like, str) or not like:
+            raise ValueError(f"query {i}: like must be a doc_id")
+        if mode == "keyword":
+            raise ValueError(f"query {i}: like searches by vector: use mode vector or hybrid")
+    if text is None and (like is None or mode != "vector"):
+        raise ValueError(f"query {i}: give a query" + (" (hybrid needs one, also with like)" if like else ", or like"))
+    if q.get("filter"):
+        validate_filter(q["filter"])
+    rerank = q.get("rerank") or None
+    if rerank is True:
+        rerank = DEFAULT_RERANKER
+    elif rerank is not None:
+        if not isinstance(rerank, str):
+            raise ValueError(f"query {i}: rerank must be true, false or a reranker's name")
+        reranker_spec(rerank)
+    if rerank is not None and text is None:
+        raise ValueError(f"query {i}: rerank reads the query with each match: give a query")
+    offset, min_score = q.get("offset") or 0, q.get("min_score")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError(f"query {i}: offset must be a whole number, 0 or more")
+    if offset + top_k > MAX_TOP_K:
+        raise ValueError(f"query {i}: offset + top_k must be at most {MAX_TOP_K}")
+    if min_score is not None and (isinstance(min_score, bool) or not isinstance(min_score, (int, float))
+                                  or not math.isfinite(min_score)):
+        raise ValueError(f"query {i}: min_score must be a number")
+    group_by, group_size = q.get("group_by") or None, q.get("group_size", 1)
+    if group_by is not None and (not isinstance(group_by, str) or group_by.startswith("$")):
+        raise ValueError(f"query {i}: group_by must be a metadata key")
+    if isinstance(group_size, bool) or not isinstance(group_size, int) or not 1 <= group_size <= MAX_GROUP_SIZE:
+        raise ValueError(f"query {i}: group_size must be between 1 and {MAX_GROUP_SIZE}")
+    diversify = q.get("diversify") or 0.0
+    if diversify is True:
+        diversify = DEFAULT_DIVERSITY
+    elif isinstance(diversify, bool) or not isinstance(diversify, (int, float)) or not 0 <= diversify <= 1:
+        raise ValueError(f"query {i}: diversify must be true, false or a weight from 0 to 1")
+    return {"text": text, "top_k": top_k, "filter": q.get("filter") or None, "passages": bool(q.get("passages")),
+            "exact": bool(q.get("exact")), "mode": mode, "rerank": rerank, "offset": offset, "min_score": min_score,
+            "like": like, "group_by": group_by, "group_size": group_size, "diversity": float(diversify)}
+
+
+def _group_key(metadata: dict, field: str, doc_id: str):
+    """What `group_by` groups a document by: its value of `field`, or, without one, the document itself."""
+    if field not in metadata:
+        return ("doc", doc_id)
+    return ("value", json.dumps(metadata[field], sort_keys=True))  # 1 and true apart; lists hashable
+
+
+def _grouped(found: list[tuple], field: str, size: int) -> list[tuple]:
+    """`found` [(doc, chunk, scores)], best first, keeping the best `size` of each group (see `_group_key`)."""
+    counts: dict = {}
+    out = []
+    for item in found:
+        doc = item[0]
+        key = _group_key(doc["metadata"], field, doc["doc_id"])
+        n = counts.get(key, 0)
+        if n < size:
+            counts[key] = n + 1
+            out.append(item)
+    return out
+
+
+def _diversified(hits: list[dict], n: int, diversity: float) -> list[dict]:
+    """The best `n` of `hits` (best first, each with its stored "_vector") by
+    Maximal Marginal Relevance: each pick maximises (1 - diversity) x its
+    score (scaled, see below) - diversity x its highest cosine
+    similarity to the picks before it. Scores are divided by the largest
+    (absolute) one: a cosine similarity or reranker score stays about what
+    it is, comparable with the similarities, and BM25 and fused scores come
+    to the same scale."""
+    if len(hits) <= 1 or diversity == 0:
+        return hits[:n]
+    scores = np.array([h["score"] for h in hits], dtype=np.float64)
+    top = float(np.abs(scores).max())
+    relevance = scores / top if top > 0 else np.ones_like(scores)
+    vecs = unit_rows(np.stack([h["_vector"] for h in hits]).astype(np.float32)).astype(np.float64)
+    closest = np.full(len(hits), -1.0)  # each candidate's highest similarity to a pick so far
+    picked = np.zeros(len(hits), dtype=bool)
+    order = []
+    for _ in range(min(n, len(hits))):
+        value = np.where(picked, -np.inf, (1 - diversity) * relevance - diversity * closest)
+        j = int(np.argmax(value))  # the first of equals: ties keep the search's order
+        picked[j] = True
+        order.append(j)
+        closest = np.maximum(closest, vecs @ vecs[j])
+    return [hits[j] for j in order]
 
 
 def _text_score(mode: str, scores: dict) -> float:

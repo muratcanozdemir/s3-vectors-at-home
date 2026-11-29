@@ -81,6 +81,7 @@ Embedding model: all-MiniLM-L6-v2
 - **`search --offset N`** skips the N best matches, for paging, and **`--min-score X`** leaves out matches scoring below X. **`facets --field KEY [--field KEY ...] [--filter JSON] [--limit N]`** counts the most common values of metadata fields; see [Facets](text-api.md#facets).
 - **`upload --ttl SECONDS`** or **`--expires-at TIME`** deletes the document then, and bulk files take `expires_at` or `ttl_seconds` per document; see [Expiring documents](text-api.md#expiring-documents).
 - **`list`** takes `--skip` and `--limit` (default 20) to page through the documents, in `doc_id` order.
+- **`search --like DOC_ID`** finds documents like that one, with or without `--query`. **`--group-by KEY`** (with `--group-size N`) keeps the best match per value of a metadata key, and **`--diversify [WEIGHT]`** sinks near-duplicates; see [Similar documents, grouping and diversity](text-api.md#similar-documents-grouping-and-diversity).
 - **`search` without `--scores`** prints `Matches: [...]`. With `--passages` it prints each match's score, doc_id and `[start:end]` span, then the best-matching passage, indented.
 
 ## Aliases and reindexing
