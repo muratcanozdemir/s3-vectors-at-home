@@ -9,13 +9,10 @@
 * **cli:** eval command to measure search quality on your own data ([0260dd9](https://github.com/muratcanozdemir/s3-vectors-at-home/commit/0260dd93eae7fa0f3013f592e209158dff170c9e))
 * **ingest:** stream JSON Lines uploads of any size ([7ca21f4](https://github.com/muratcanozdemir/s3-vectors-at-home/commit/7ca21f429bbb84180fd0be23c0b48e7efd9e10ba))
 * **search:** find documents like one, group results and diversify them ([a9d6a07](https://github.com/muratcanozdemir/s3-vectors-at-home/commit/a9d6a07ca134ec5e15dd20802da3c30987a224b7))
-* **search:** similar documents, grouping, diversity, and an eval command ([5a7d23f](https://github.com/muratcanozdemir/s3-vectors-at-home/commit/5a7d23f7e235046a7d3512eea6536db6a48bd482))
-* stream large uploads, and back up to a bucket ([0c1e394](https://github.com/muratcanozdemir/s3-vectors-at-home/commit/0c1e3941a3a5bc7fe435eafda19a2eb44e55222a))
 
 
 ### Performance Improvements
 
-* **search:** cache query embeddings ([9ac55f4](https://github.com/muratcanozdemir/s3-vectors-at-home/commit/9ac55f42e9c9df6d9dc9be3980c8e908867e88e1))
 * **search:** cache query embeddings ([241ba0f](https://github.com/muratcanozdemir/s3-vectors-at-home/commit/241ba0fdcfdc0ee98af86e396a7aaeeaaf143f5b))
 
 ## [0.3.0](https://github.com/muratcanozdemir/s3-vectors-at-home/compare/v0.2.0...v0.3.0) (2026-11-29)
