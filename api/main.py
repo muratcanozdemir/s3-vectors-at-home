@@ -15,6 +15,7 @@ from vectorstore.core import (
     MAX_BATCH_QUERIES,
     MAX_FACET_FIELDS,
     MAX_FACET_VALUES,
+    MAX_GROUP_SIZE,
     MAX_PAGE_SIZE,
     MAX_TOP_K,
     IndexAlreadyExistsError,
@@ -134,7 +135,7 @@ class BulkDocUpload(BaseModel):
 
 
 class SearchRequest(BaseModel):
-    query: str
+    query: str | None = Field(None, description="What to search for; may be left out with `like` in vector mode")
     top_k: int = Field(5, ge=1, le=MAX_TOP_K)
     filter: dict[str, Any] | None = Field(
         None, description="Metadata filter, e.g. {\"lang\": \"en\", \"year\": {\"$gte\": 2020}}"
@@ -150,6 +151,14 @@ class SearchRequest(BaseModel):
     )
     min_score: float | None = Field(None, description="Leave out matches scoring below this (the final score)")
     offset: int = Field(0, ge=0, lt=MAX_TOP_K, description="Skip this many of the best matches first (paging)")
+    like: str | None = Field(
+        None, description="A doc_id: find documents like it, by its stored vector (with `query`: like it, about that)"
+    )
+    group_by: str | None = Field(None, description="A metadata key: at most `group_size` matches per value of it")
+    group_size: int = Field(1, ge=1, le=MAX_GROUP_SIZE, description="With `group_by`: matches kept per value")
+    diversify: bool | float = Field(
+        False, description="Re-order by MMR so near-duplicates sink: true, or how much to weigh diversity (0 to 1)"
+    )
 
 
 class FacetRequest(BaseModel):
@@ -269,10 +278,7 @@ def _document_routes(router: APIRouter, index_dep):
 
     @router.post("/search")
     def search(req: SearchRequest, index: str = from_route):
-        results = get_store().search_with_scores(
-            req.query, req.top_k, index=index, filter=req.filter, passages=req.passages, exact=req.exact,
-            mode=req.mode, rerank=req.rerank, min_score=req.min_score, offset=req.offset,
-        )
+        results = get_store().search_with_scores(index=index, **req.model_dump())
         # `matches` (bare doc_ids) is kept as-is for existing clients;
         # `results` adds score and metadata per match.
         return {"matches": [r["doc_id"] for r in results], "results": results}

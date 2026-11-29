@@ -81,7 +81,35 @@ Embedding model: all-MiniLM-L6-v2
 - **`search --offset N`** skips the N best matches, for paging, and **`--min-score X`** leaves out matches scoring below X. **`facets --field KEY [--field KEY ...] [--filter JSON] [--limit N]`** counts the most common values of metadata fields; see [Facets](text-api.md#facets).
 - **`upload --ttl SECONDS`** or **`--expires-at TIME`** deletes the document then, and bulk files take `expires_at` or `ttl_seconds` per document; see [Expiring documents](text-api.md#expiring-documents).
 - **`list`** takes `--skip` and `--limit` (default 20) to page through the documents, in `doc_id` order.
+- **`search --like DOC_ID`** finds documents like that one, with or without `--query`. **`--group-by KEY`** (with `--group-size N`) keeps the best match per value of a metadata key, and **`--diversify [WEIGHT]`** sinks near-duplicates; see [Similar documents, grouping and diversity](text-api.md#similar-documents-grouping-and-diversity).
 - **`search` without `--scores`** prints `Matches: [...]`. With `--passages` it prints each match's score, doc_id and `[start:end]` span, then the best-matching passage, indented.
+
+## Measuring search quality
+
+`eval` scores searches against documents you know should come back, so you can compare search modes, re-ranking, models and index settings on your own data. Write one judgment per line, JSON Lines: a query and its relevant doc_ids, either as a list or as `{doc_id: grade}`, where a higher grade is more relevant. A judgment can also have a `filter`.
+
+```bash
+cat > judgments.jsonl <<'JSONL'
+{"query": "shopping for breakfast", "relevant": ["note-3"]}
+{"query": "coffee", "relevant": {"note-1": 2}}
+JSONL
+s3-vectors-cli eval --index cli-demo --file judgments.jsonl --mode vector --mode keyword --top-k 1
+```
+
+```
+2 queries, k=1
+index     mode    rerank    recall@1    mrr@1   ndcg@1  ms/query
+cli-demo  vector  no           1.000    1.000    1.000       7.2
+cli-demo  keyword no           0.500    0.500    0.500       0.7
+```
+
+- **The measures,** each averaged over the queries, at k = `--top-k` (default 10):
+    - **recall@k:** the share of a query's relevant documents in its top k.
+    - **MRR@k:** 1 / the rank of the first relevant result, or 0 if none is in the top k.
+    - **nDCG@k:** how close the ranking is to the best possible order of the relevant documents, from 0 to 1, with grade *g* counting 2^*g* − 1.
+- **Comparing:** repeat `--index` (an index or an alias) and `--mode` to get a row for each combination. `--rerank` adds a re-ranked row for each, and `--exact` searches approximate indexes exactly. To compare models, precision or HNSW settings, [reindex](#aliases-and-reindexing) into indexes with each and pass them all.
+- **Speed:** `ms/query` includes embedding the queries, which go 100 at a time, as a [batch search](text-api.md#batch-search) does.
+- **`--json`** prints the rows as JSON instead.
 
 ## Aliases and reindexing
 

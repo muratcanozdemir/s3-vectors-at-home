@@ -5,7 +5,7 @@ import sys
 
 from minio.error import S3Error
 
-from vectorstore import backup, logs
+from vectorstore import backup, evaluate, logs
 from vectorstore.backup import BackupError
 from vectorstore.core import (
     BUCKET,
@@ -60,7 +60,8 @@ def cmd_search(args):
     flt = _json_arg(args.filter, "filter") if args.filter else None
     store = get_store()
     how = {"index": args.index, "filter": flt, "exact": args.exact, "mode": args.mode, "rerank": args.rerank,
-           "min_score": args.min_score, "offset": args.offset}
+           "min_score": args.min_score, "offset": args.offset, "like": args.like, "group_by": args.group_by,
+           "group_size": args.group_size, "diversify": args.diversify or False}
     if args.passages:
         for r in store.search_with_scores(args.query, args.top_k, passages=True, **how):
             print(f"{r['score']:.4f}  {r['doc_id']}  [{r['span'][0]}:{r['span'][1]}]")
@@ -70,6 +71,25 @@ def cmd_search(args):
             print(f"{r['score']:.4f}  {r['doc_id']}")
     else:
         print("Matches:", store.search(args.query, args.top_k, **how))
+
+
+def cmd_eval(args):
+    with open(args.file, encoding="utf-8") as f:
+        judgments = evaluate.load_judgments(f)
+    store = get_store()
+    rows = [evaluate.evaluate(store, judgments, index, top_k=args.top_k, mode=mode, rerank=rerank, exact=args.exact)
+            for index in args.index or [DEFAULT_INDEX] for mode in args.mode or ["vector"]
+            for rerank in ([False, True] if args.rerank else [False])]
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return
+    k = args.top_k
+    width = max(len("index"), *(len(r["index"]) for r in rows))
+    print(f"{len(judgments)} queries, k={k}")
+    print(f"{'index':<{width}}  {'mode':<8}{'rerank':<8}{f'recall@{k}':>10}{f'mrr@{k}':>9}{f'ndcg@{k}':>9}{'ms/query':>10}")
+    for r in rows:
+        print(f"{r['index']:<{width}}  {r['mode']:<8}{'yes' if r['rerank'] else 'no':<8}{r['recall']:>10.3f}"
+              f"{r['mrr']:>9.3f}{r['ndcg']:>9.3f}{r['ms_per_query']:>10.1f}")
 
 
 def cmd_facets(args):
@@ -248,7 +268,8 @@ def build_parser() -> argparse.ArgumentParser:
     bup.set_defaults(func=cmd_bulk_upload)
 
     s = subp.add_parser("search", parents=[index_opt], help="Search for docs by text query")
-    s.add_argument("--query", required=True)
+    s.add_argument("--query", help="what to search for (may be left out with --like)")
+    s.add_argument("--like", metavar="DOC_ID", help="find documents like this one (with --query: like it, about that)")
     s.add_argument("--top-k", type=int, default=5)
     s.add_argument("--filter", help='metadata filter as JSON, e.g. \'{"lang": "en"}\'')
     s.add_argument("--scores", action="store_true", help="Print one 'score  doc_id' line per match")
@@ -259,6 +280,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--rerank", action="store_true", help="Re-order the best 50 matches with a cross-encoder")
     s.add_argument("--min-score", type=float, help="Leave out matches scoring below this")
     s.add_argument("--offset", type=int, default=0, help="Skip this many of the best matches first (paging)")
+    s.add_argument("--group-by", metavar="FIELD", help="Keep at most --group-size matches per value of this metadata key")
+    s.add_argument("--group-size", type=int, default=1, help="With --group-by: matches per value (default 1)")
+    s.add_argument("--diversify", type=float, nargs="?", const=0.5, metavar="WEIGHT",
+                   help="Re-order so near-duplicates sink (MMR); WEIGHT 0-1, how much diversity counts (default 0.5)")
     s.set_defaults(func=cmd_search)
 
     fc = subp.add_parser("facets", parents=[index_opt], help="Count the most common values of metadata fields")
@@ -266,6 +291,19 @@ def build_parser() -> argparse.ArgumentParser:
     fc.add_argument("--filter", help="count only the documents matching this filter (JSON)")
     fc.add_argument("--limit", type=int, default=10, help="values per field (default 10)")
     fc.set_defaults(func=cmd_facets)
+
+    ev = subp.add_parser("eval", help="Measure search quality (recall, MRR, nDCG) against known relevant documents")
+    ev.add_argument("--file", required=True,
+                    help='JSON Lines, one {"query": ..., "relevant": [doc_id, ...] or {doc_id: grade}} per line')
+    ev.add_argument("--index", action="append", metavar="NAME",
+                    help=f"index (or alias) to evaluate; repeat to compare indexes (default: {DEFAULT_INDEX})")
+    ev.add_argument("--mode", action="append", choices=["vector", "keyword", "hybrid"],
+                    help="search mode; repeat to compare modes (default: vector)")
+    ev.add_argument("--rerank", action="store_true", help="Also run every configuration re-ranked, to compare")
+    ev.add_argument("--exact", action="store_true", help="On an approximate index, compare against every vector")
+    ev.add_argument("--top-k", type=int, default=10, help="results per query, the k of the measures (default 10)")
+    ev.add_argument("--json", action="store_true", help="Print the results as JSON")
+    ev.set_defaults(func=cmd_eval)
 
     g = subp.add_parser("get", parents=[index_opt], help="Get a document by id")
     g.add_argument("--doc-id", required=True)
