@@ -196,11 +196,19 @@ def test_index_in_missing_bucket_is_not_found(s3v):
     assert _code(e) == "NotFoundException"
 
 
-def test_full_text_search_config_is_rejected(s3v):
+def test_full_text_and_hybrid_search_through_the_sdk(s3v):
     bucket = _bucket(s3v)
-    with pytest.raises(ClientError) as e:
-        _index(s3v, bucket, metadataConfiguration={"textSearchConfigurations": [{"metadataKey": "body"}]})
-    assert _code(e) == "ValidationException"
+    index = _index(s3v, bucket, metadataConfiguration={"textSearchConfigurations": [{"metadataKey": "body"}]})
+    got = s3v.get_index(vectorBucketName=bucket, indexName=index)["index"]["metadataConfiguration"]
+    assert got["textSearchConfigurations"] == [{"metadataKey": "body", "status": "ACTIVE"}]
+    _put(s3v, bucket, index, [("a", [1, 0, 0], {"body": "red apples"}), ("b", [0, 1, 0], {"body": "green pears"})])
+    r = s3v.query_vectors(vectorBucketName=bucket, indexName=index, topK=2, returnScores=True,
+                          queryTexts=[{"text": "apples", "metadataKey": "body"}])
+    assert [v["key"] for v in r["vectors"]] == ["a"]
+    assert r["vectors"][0]["scores"]["bm25Scores"][0]["metadataKey"] == "body"
+    r = s3v.query_vectors(vectorBucketName=bucket, indexName=index, topK=2, returnScores=True,
+                          queryVector={"float32": [0, 1, 0]}, queryTexts=[{"text": "apples", "metadataKey": "body"}])
+    assert {v["key"] for v in r["vectors"]} == {"a", "b"} and all("fused" in v["scores"] for v in r["vectors"])
 
 
 @pytest.mark.parametrize("name", ["UPPER", "-start", "end-", "has_underscore", "a" * 64])
@@ -370,7 +378,7 @@ def test_query_pages_beyond_100(s3v):
         ("/QueryVectors", {"topK": 1, "queryVector": {"float32": [1, 2]}}, "query dimension"),
         ("/QueryVectors", {"topK": 1, "queryVector": {"float32": [0, 0, 0]}}, "zero query, cosine"),
         ("/QueryVectors", {"topK": 10001, "queryVector": {"float32": [1, 2, 3]}}, "topK too big"),
-        ("/QueryVectors", {"topK": 1, "queryTexts": [{"text": "hi", "metadataKey": "body"}]}, "full-text search"),
+        ("/QueryVectors", {"topK": 1, "queryTexts": [{"text": "hi", "metadataKey": "body"}]}, "key not full-text searchable"),
         ("/QueryVectors", {"topK": 1, "queryVector": {"float32": [1, 2, 3]}, "filter": {"a": {"$in": []}}}, "empty $in"),
         ("/QueryVectors", {"topK": 1, "queryVector": {"float32": [1, 2, 3]}, "filter": {"a": {"$regex": "x"}}}, "unknown operator"),
         ("/QueryVectors", {"topK": 1, "queryVector": {"float32": [1, 2, 3]}, "filter": {"a": {"$in": list(range(101))}}}, "101 constraints"),

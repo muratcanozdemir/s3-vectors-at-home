@@ -60,7 +60,7 @@ embed_duration = Histogram(
 embedded_texts = Counter("s3vah_embedded_texts_total", "Texts (queries and chunks) embedded, by model.", ["model"])
 model_loads = Counter("s3vah_model_loads_total", "Embedding models loaded into memory, by model.", ["model"])
 searches = Counter(
-    "s3vah_searches_total", "Searches run, by how the index is searched (exact or approximate).", ["search"]
+    "s3vah_searches_total", "Searches run, by kind: exact or approximate vector search, full-text (text), or hybrid.", ["search"]
 )
 search_duration = Histogram(
     "s3vah_search_seconds", "Time to search an index for one query, not counting embedding it.",

@@ -81,6 +81,9 @@ MAX_FILTERABLE_STRING_BYTES = 2 * 1024
 MAX_NON_FILTERABLE_KEYS = 10
 MAX_FILTER_CONSTRAINTS = 100
 DISTANCE_METRICS = ("euclidean", "cosine")
+MAX_TEXT_SEARCH_KEYS = 10
+MAX_QUERY_TEXT_LENGTH = 1024
+TEXT_SEARCH_LANGUAGES = ("en", "fr", "es", "pt", "it", "de", "nl", "zh", "ja", "ko")
 
 
 class S3VectorsError(Exception):
@@ -235,6 +238,56 @@ def validate_metadata(metadata, non_filterable: set[str]) -> dict:
     if len(json.dumps(filterable).encode()) > MAX_FILTERABLE_METADATA_BYTES:
         raise _invalid(f"filterable metadata exceeds {MAX_FILTERABLE_METADATA_BYTES} bytes")
     return clean
+
+
+def validate_text_search_configurations(configs) -> list[dict]:
+    """Validated textSearchConfigurations: up to 10 {"metadataKey", and
+    optionally "language"}, one per key. Every language is analysed the same
+    way (see vectorstore.fulltext); it's kept and returned as given."""
+    if configs is None:
+        return []
+    if not isinstance(configs, list) or len(configs) > MAX_TEXT_SEARCH_KEYS:
+        raise _invalid(f"textSearchConfigurations takes up to {MAX_TEXT_SEARCH_KEYS} configurations")
+    out, seen = [], set()
+    for i, cfg in enumerate(configs):
+        if not isinstance(cfg, dict):
+            raise _invalid(f"textSearchConfigurations[{i}] must be an object")
+        key = _str(cfg, "metadataKey", 1, MAX_METADATA_KEY_LENGTH, required=True)
+        if key in seen:
+            raise _invalid(f"textSearchConfigurations has metadata key {key!r} more than once")
+        seen.add(key)
+        entry = {"metadataKey": key}
+        language = cfg.get("language")
+        if language is not None:
+            if language not in TEXT_SEARCH_LANGUAGES:
+                raise _invalid(f"language must be one of {list(TEXT_SEARCH_LANGUAGES)}")
+            entry["language"] = language
+        out.append(entry)
+    return out
+
+
+def validate_query_texts(texts, searchable: set[str]) -> list[tuple[str, str]]:
+    """queryTexts as [(metadata key, text)]: 1-10 entries, each a distinct
+    key the index makes full-text searchable, with 1-1,024 characters of text."""
+    if not isinstance(texts, list) or not 1 <= len(texts) <= MAX_TEXT_SEARCH_KEYS:
+        raise _invalid(f"queryTexts takes 1 to {MAX_TEXT_SEARCH_KEYS} queries")
+    out, seen = [], set()
+    for i, t in enumerate(texts):
+        if not isinstance(t, dict):
+            raise _invalid(f"queryTexts[{i}] must be an object")
+        text = _str(t, "text", 1, MAX_QUERY_TEXT_LENGTH, required=True)
+        key = _str(t, "metadataKey", 1, MAX_METADATA_KEY_LENGTH, required=True)
+        try:
+            _require_unicode(key, text)
+        except ValueError as e:
+            raise _invalid(str(e)) from None
+        if key in seen:
+            raise _invalid(f"queryTexts has metadata key {key!r} more than once")
+        if key not in searchable:
+            raise _invalid(f"metadata key {key!r} isn't full-text searchable in this index (see textSearchConfigurations)")
+        seen.add(key)
+        out.append((key, text))
+    return out
 
 
 def validate_query_filter(flt, non_filterable: set[str]) -> dict:
@@ -493,8 +546,7 @@ class S3VectorsService:
         mcfg = req.get("metadataConfiguration") or {}
         if not isinstance(mcfg, dict):
             raise _invalid("metadataConfiguration must be an object")
-        if mcfg.get("textSearchConfigurations"):
-            raise _invalid("full-text search (textSearchConfigurations) is not supported")
+        text_search = validate_text_search_configurations(mcfg.get("textSearchConfigurations"))
         non_filterable = mcfg.get("nonFilterableMetadataKeys") or []
         if (
             not isinstance(non_filterable, list)
@@ -504,6 +556,7 @@ class S3VectorsService:
             raise _invalid(f"nonFilterableMetadataKeys takes up to {MAX_NON_FILTERABLE_KEYS} keys of 1-63 characters")
         config = {
             "nonFilterableMetadataKeys": sorted(set(non_filterable)),
+            "textSearchConfigurations": text_search,
             "encryption": self._encryption(req.get("encryptionConfiguration")),
             "tags": _tags(req.get("tags") or {}),
         }
@@ -545,8 +598,15 @@ class S3VectorsService:
             "distanceMetric": info["metric"],
             "encryptionConfiguration": info["config"].get("encryption", {"sseType": "AES256"}),
         }
+        mcfg = {}
         if info["config"].get("nonFilterableMetadataKeys"):
-            out["metadataConfiguration"] = {"nonFilterableMetadataKeys": info["config"]["nonFilterableMetadataKeys"]}
+            mcfg["nonFilterableMetadataKeys"] = info["config"]["nonFilterableMetadataKeys"]
+        if info["config"].get("textSearchConfigurations"):
+            # Built on the first search of the key, in moments: never "BUILDING".
+            mcfg["textSearchConfigurations"] = [{**c, "status": "ACTIVE"}
+                                                for c in info["config"]["textSearchConfigurations"]]
+        if mcfg:
+            out["metadataConfiguration"] = mcfg
         return {"index": out}
 
     # -- tags -------------------------------------------------------------------
@@ -696,14 +756,19 @@ class S3VectorsService:
         return {}
 
     def query_vectors(self, req: dict) -> dict:
+        """A vector search (queryVector), a full-text search (queryTexts), or
+        both: a hybrid search, ranked by Reciprocal Rank Fusion."""
         bucket, index, store = self._index_store(req)
-        if req.get("queryTexts"):
-            raise _invalid("full-text and hybrid search (queryTexts) are not supported; use queryVector")
-        if req.get("queryVector") is None:
-            raise _invalid("queryVector is required")
-        query = _vector(req["queryVector"], "queryVector")
+        query = None if req.get("queryVector") is None else _vector(req["queryVector"], "queryVector")
+        texts = None
+        if req.get("queryTexts") is not None:
+            config = self._index_info(store, bucket, index)["config"]
+            searchable = {c["metadataKey"] for c in config.get("textSearchConfigurations", [])}
+            texts = validate_query_texts(req["queryTexts"], searchable)
+        if query is None and texts is None:
+            raise _invalid("specify queryVector, queryTexts, or both")
         return_meta, return_distance = _bool(req, "returnMetadata"), _bool(req, "returnDistance")
-        _bool(req, "returnScores")
+        return_scores = _bool(req, "returnScores")
         top_k = _int(req, "topK", 1, MAX_TOP_K)
         if top_k is None:
             raise _invalid("topK is required")
@@ -715,7 +780,7 @@ class S3VectorsService:
         # Pages of QUERY_PAGE_SIZE: a token carries the offset and a digest of
         # the query, so it can't be replayed against a different one.
         digest = hashlib.sha256(
-            json.dumps([bucket, index, query, top_k, flt], sort_keys=True).encode()
+            json.dumps([bucket, index, query, top_k, flt, texts], sort_keys=True).encode()
         ).hexdigest()[:16]
         token = _decode_token(_str(req, "nextToken", 1, 4096))
         offset = 0
@@ -723,15 +788,22 @@ class S3VectorsService:
             if token.get("q") != digest or not isinstance(token.get("offset"), int):
                 raise _invalid("nextToken belongs to a different query")
             offset = token["offset"]
-        metric, hits = self._call(store.query_vectors, bucket, index, index, query, top_k, flt)
+        metric, hits = self._call(store.query_vectors, bucket, index, index, query, top_k, flt, False, texts)
         page = hits[offset: offset + QUERY_PAGE_SIZE]
         vectors = []
         for h in page:
             v = {"key": h["key"]}
-            if return_distance:
+            if return_distance and "distance" in h:
                 v["distance"] = h["distance"]
             if return_meta:
                 v["metadata"] = h["metadata"]
+            if return_scores and "scores" in h:
+                scores = {"bm25Scores": [{"metadataKey": k, "score": s} for k, s in h["scores"]["bm25"].items()]}
+                if "fused" in h["scores"]:
+                    scores["fused"] = h["scores"]["fused"]
+                    if "distance" in h:
+                        scores["vectorDistance"] = h["distance"]
+                v["scores"] = scores
             vectors.append(v)
         out = {"vectors": vectors, "distanceMetric": metric}
         if offset + QUERY_PAGE_SIZE < len(hits):

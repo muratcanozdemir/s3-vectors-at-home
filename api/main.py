@@ -124,6 +124,9 @@ class SearchRequest(BaseModel):
     )
     passages: bool = Field(False, description="Add each match's best-matching passage and its character span")
     exact: bool = Field(False, description="On an approximate index, compare against every vector instead")
+    mode: Literal["vector", "keyword", "hybrid"] = Field(
+        "vector", description="vector: by meaning (embeddings); keyword: by words (BM25); hybrid: both, fused (RRF)"
+    )
 
 
 class BatchSearchRequest(BaseModel):
@@ -217,7 +220,8 @@ def _document_routes(router: APIRouter, index_dep):
     @router.post("/search")
     def search(req: SearchRequest, index: str = from_route):
         results = get_store().search_with_scores(
-            req.query, req.top_k, index=index, filter=req.filter, passages=req.passages, exact=req.exact
+            req.query, req.top_k, index=index, filter=req.filter, passages=req.passages, exact=req.exact,
+            mode=req.mode,
         )
         # `matches` (bare doc_ids) is kept as-is for existing clients;
         # `results` adds score and metadata per match.

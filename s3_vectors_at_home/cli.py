@@ -50,15 +50,16 @@ def cmd_bulk_upload(args):
 def cmd_search(args):
     flt = _json_arg(args.filter, "filter") if args.filter else None
     store = get_store()
+    how = {"index": args.index, "filter": flt, "exact": args.exact, "mode": args.mode}
     if args.passages:
-        for r in store.search_with_scores(args.query, args.top_k, index=args.index, filter=flt, passages=True, exact=args.exact):
+        for r in store.search_with_scores(args.query, args.top_k, passages=True, **how):
             print(f"{r['score']:.4f}  {r['doc_id']}  [{r['span'][0]}:{r['span'][1]}]")
             print("    " + " ".join(r["passage"].split()))
     elif args.scores:
-        for r in store.search_with_scores(args.query, args.top_k, index=args.index, filter=flt, exact=args.exact):
+        for r in store.search_with_scores(args.query, args.top_k, **how):
             print(f"{r['score']:.4f}  {r['doc_id']}")
     else:
-        print("Matches:", store.search(args.query, args.top_k, index=args.index, filter=flt, exact=args.exact))
+        print("Matches:", store.search(args.query, args.top_k, **how))
 
 
 def cmd_get(args):
@@ -187,6 +188,8 @@ def main():
     s.add_argument("--scores", action="store_true", help="Print one 'score  doc_id' line per match")
     s.add_argument("--passages", action="store_true", help="Also print each match's best-matching passage")
     s.add_argument("--exact", action="store_true", help="On an approximate index, compare against every vector")
+    s.add_argument("--mode", choices=["vector", "keyword", "hybrid"], default="vector",
+                   help="vector: by meaning (default); keyword: by words (BM25); hybrid: both, fused")
     s.set_defaults(func=cmd_search)
 
     g = subp.add_parser("get", parents=[index_opt], help="Get a document by id")

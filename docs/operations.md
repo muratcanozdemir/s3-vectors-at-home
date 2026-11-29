@@ -40,7 +40,7 @@ Every worker process keeps each index it has used in memory: vectors, text and m
 - **The budget:** `S3VAH_CACHE_MB` caps what one process holds across all its indexes, text and S3 Vectors alike. When the total goes over, the indexes used least recently are dropped. The next request for a dropped index reloads it from MinIO (about 0.3 s for 50,000 documents), so set the budget above what your busy indexes need, and let it trim the ones used rarely.
 - **The index in use** is never dropped. An index bigger than the whole budget still works; it's just the only one kept.
 - **Without a budget** (the default), nothing is dropped, as in earlier versions.
-- **Approximate indexes** count their graph too, and the field indexes filters build.
+- **Approximate indexes** count their graph too, and the field indexes filters build. So do the word indexes of [keyword and hybrid search](text-api.md#keyword-and-hybrid-search), about 50 bytes per distinct word per document, built on an index's first such search.
 - **Watching it:** `GET /status` reports this worker's `cache`: how many indexes it holds, their estimated `bytes`, the `max_bytes` budget, and the `evictions` so far. Frequent evictions mean the budget is too small for the working set. The size is an estimate: it came within about 10% of measured memory for 384- and 1,024-dimension indexes.
 - **With several workers,** each has its own budget: total memory is up to `WEB_CONCURRENCY` × `S3VAH_CACHE_MB`, plus about 240 MB per worker for the server and the model before any index is loaded.
 
@@ -170,7 +170,7 @@ scrape_configs:
 | `s3vah_http_requests_total`, `s3vah_http_request_duration_seconds` | `method`, `route`, `status` | Traffic, errors and latency per route. `route` is the template, such as `/indexes/{index}/search`. Unmatched paths share one value, `<unmatched>`. |
 | `s3vah_http_requests_in_progress` | | Requests being answered now. |
 | `s3vah_embedding_seconds`, `s3vah_embedded_texts_total` | `model` | Embedding time per batch, and texts embedded. This is usually most of a search's or upload's time. |
-| `s3vah_searches_total`, `s3vah_search_seconds` | `search` (`exact`, `approximate`) | Search time, not counting embedding the query. |
+| `s3vah_searches_total`, `s3vah_search_seconds` | `search` (`exact`, `approximate`, `text`, `hybrid`) | Search time, not counting embedding the query. A hybrid search's vector part isn't counted again as exact or approximate. |
 | `s3vah_index_commits_total` | `result` (`committed`, `noop`, `gave_up`, `error`) | Writes. `gave_up` is a write that lost to concurrent writers for 30 s: a 503. |
 | `s3vah_index_commit_seconds` | | Time per write, including retries. |
 | `s3vah_index_write_conflicts_total` | | Manifest updates retried after losing to another writer. A steady rate means contention on the same index. |

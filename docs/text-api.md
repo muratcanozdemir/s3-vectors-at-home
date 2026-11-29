@@ -104,6 +104,36 @@ curl -sf -X POST localhost:8000/indexes/papers/search -H 'content-type: applicat
 
 The filter language is in [Filters](filters.md).
 
+## Keyword and hybrid search
+
+A search matches by meaning unless it says otherwise. `"mode"` changes that:
+
+| `mode` | Matches | `score` |
+|---|---|---|
+| `vector` (default) | by meaning: the query's embedding against the documents' | cosine similarity, −1 to 1 |
+| `keyword` | by the query's words, ranked by [BM25](https://en.wikipedia.org/wiki/Okapi_BM25) | BM25, 0 and up |
+| `hybrid` | both, fused by [Reciprocal Rank Fusion](https://plg.uwaterloo.ca/~gvcormac/cormacksigir09-rrf.pdf) | the fused score |
+
+Keyword search finds exact words that embeddings blur: names, codes, rare terms. A document that shares no word with the query doesn't match at all.
+
+```bash
+curl -sf -X POST localhost:8000/indexes/papers/search -H 'content-type: application/json' \
+  -d '{"query": "convolutional", "mode": "keyword"}' | jq -e '.matches == ["gcn"]'
+```
+
+Hybrid search runs both and fuses their rankings, which usually beats either one alone. Each result also has `scores`: `vector` (cosine similarity) if the vector search found the document, and `keyword` (BM25) if it shares words with the query.
+
+```bash
+curl -sf -X POST localhost:8000/indexes/papers/search -H 'content-type: application/json' \
+  -d '{"query": "transformers for image recognition", "mode": "hybrid", "top_k": 2}' \
+  | jq -e '.matches[0] == "vit" and (.results[0].scores | has("vector") and has("keyword"))'
+```
+
+- **Words:** text is split into words of letters and digits, compared without case and after Unicode normalisation, so `Ｆｕｌｌ` matches `full`. Chinese, Japanese and Korean, which aren't written with spaces, are split into overlapping pairs of characters. There's no stemming: `network` doesn't match `networks`.
+- **Fusing:** the top 100 (or `top_k`, if more) of each ranking are fused. A document's fused score is the sum of 1 / (60 + its rank) over the rankings it's in.
+- **Filters, passages and batches** work the same in every mode. A keyword match's passage is the chunk with most of the query's words. A keyword search doesn't embed the query.
+- **Cost:** the first keyword or hybrid search of an index builds its word index, which takes about 2 s per 100,000 documents of 60 words. After that it's kept up to date as documents change, and costs about 2 MB of memory per 1,000 such documents. A search takes 2–25 ms on 100,000 documents, slower for very common words.
+
 ## Long documents
 
 The model reads at most 256 tokens (roughly 150–200 words) at a time. A longer text is split into chunks that fit, each sharing 32 tokens with the one before and never cutting a word in half, and every chunk gets its own vector. The document is still one document: getting, listing, counting, replacing and deleting work on the whole of it.

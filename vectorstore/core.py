@@ -28,6 +28,14 @@ from vectorstore.embedding import (
     model_spec,
 )
 from vectorstore.filters import FilterIndex, validate_filter, validate_metadata
+from vectorstore.fulltext import (
+    HYBRID_CANDIDATES,
+    TextIndex,
+    analyze,
+    fuse,
+    metadata_text,
+    top,
+)
 from vectorstore.vectors import (
     APPROXIMATE,
     FlatVectors,
@@ -44,6 +52,8 @@ MAX_DOC_ID_LENGTH = 512
 MAX_TOP_K = 1000
 MAX_PAGE_SIZE = 1000
 MAX_BATCH_QUERIES = 100
+# How the text API matches a query: by embedding, by words (BM25), or both.
+SEARCH_MODES = ("vector", "keyword", "hybrid")
 # Index names: 1-63 of [a-z0-9-], not starting or ending with "-".
 _INDEX_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
@@ -464,11 +474,13 @@ class _IndexState:
     (see vectorstore.vectors) holds one vector per chunk: chunk 0 under the
     document's id, chunk i under `chunk_label(doc_id, i)`; `owner` maps each
     of the latter to (document id, i). `filters` indexes the metadata
-    fields filters have used, built on the first filtered search.
+    fields filters have used, built on the first filtered search. `texts`
+    maps a field to its full-text (BM25) index, built on the first search
+    of it: None is the document text, any other name a metadata key.
     """
 
-    __slots__ = ("_filter_entries", "_vector_bytes", "by_id", "dim", "docs", "filters", "metric", "model",
-                 "nbytes", "owner", "raw", "vectors")
+    __slots__ = ("_filter_entries", "_text_entries", "_vector_bytes", "by_id", "dim", "docs", "filters", "metric",
+                 "model", "nbytes", "owner", "raw", "texts", "vectors")
 
     def __init__(self, dim: int, metric: str = "cosine", raw: bool = False, vectors=None):
         # Vectors are compared by squared L2 distance. For "cosine" they are
@@ -483,10 +495,12 @@ class _IndexState:
         self.by_id: dict[str, int] = {}
         self.owner: dict[int, tuple[int, int]] = {}
         self.filters: FilterIndex | None = None
+        self.texts: dict[str | None, TextIndex] = {}
         self.model: str | None = None  # a text index's embedding model
         # Estimated memory held, kept up to date by `apply` (see `_batch_bytes`).
         self.nbytes = 0
         self._filter_entries = 0  # filter index entries counted in nbytes
+        self._text_entries = 0  # full-text index entries counted in nbytes
         self._vector_bytes = (
             int(4.4 * dim) + 56 + (4 * dim + 112 if raw else 0) + self.vectors.extra_bytes_per_vector
         )
@@ -496,6 +510,11 @@ class _IndexState:
         entries = self.filters.entries if self.filters is not None else 0
         self.nbytes += 100 * (entries - self._filter_entries)
         self._filter_entries = entries
+        # ~50 bytes a (term, document) posting or document length: measured
+        # with tracemalloc, 100,000 documents of 60 words (198 MB).
+        entries = sum(t.entries + t.documents for t in self.texts.values())
+        self.nbytes += 50 * (entries - self._text_entries)
+        self._text_entries = entries
 
     def apply(self, latest: dict[str, tuple], saved_graph: "_SavedGraph | None" = None):
         """Make each doc_id in `latest` ({doc_id: record}) match its record.
@@ -514,6 +533,8 @@ class _IndexState:
                 del self.by_id[doc["doc_id"]]
                 if filters is not None:
                     filters.remove(k, doc["metadata"])
+                for field, text_index in self.texts.items():
+                    text_index.remove(k, _field_text(doc["text"], doc["metadata"], field))
                 self.nbytes -= _batch_bytes(
                     self._vector_bytes,
                     [(None, doc["doc_id"], doc["text"], doc["metadata"], None, doc.get("spans"))],
@@ -559,6 +580,9 @@ class _IndexState:
         if filters is not None:
             for rec in upserts:
                 filters.add(keys[rec[1]], rec[3])
+        for field, text_index in self.texts.items():
+            for rec in upserts:
+                text_index.add(keys[rec[1]], _field_text(rec[2], rec[3], field))
         self.nbytes += _batch_bytes(self._vector_bytes, upserts, row)
         self._count_filter_bytes()
         searchable = np.ascontiguousarray(searchable, dtype=np.float32)
@@ -576,6 +600,80 @@ class _IndexState:
         selected = self.filters.select(filter)
         self._count_filter_bytes()
         return selected
+
+    def text_index(self, field: str | None) -> TextIndex:
+        """The full-text index of `field` (None: the document text), built on first use."""
+        index = self.texts.get(field)
+        if index is None:
+            index = TextIndex()
+            for key, doc in self.docs.items():
+                index.add(key, _field_text(doc["text"], doc["metadata"], field))
+            self.texts[field] = index
+            self._count_filter_bytes()
+        return index
+
+    def ranked(
+        self,
+        q: np.ndarray | None,
+        texts: list[tuple[str | None, str]],
+        top_k: int,
+        filter: dict | None,
+        exact: bool = False,
+    ) -> list[tuple[dict, int, dict]]:
+        """Full-text or hybrid search: the top_k [(doc, chunk, scores)] best first.
+
+        `texts` is [(field, query text)] (field None: the document text).
+        Without `q`, documents are ranked by their BM25 score summed over
+        the fields. With `q` too, the top HYBRID_CANDIDATES of the vector
+        search (see `search`) and of the full-text ranking are fused by
+        Reciprocal Rank Fusion. `scores` is {"bm25": {field: score} for the
+        fields the document matched, "text": their sum or None, "distance":
+        squared L2 distance if the vector search found it, else None,
+        "fused": the RRF score of a hybrid search, else None}. `chunk` is
+        the vector search's closest chunk, or else the chunk sharing most
+        terms with the query.
+        """
+        how = "hybrid" if q is not None else "text"
+        started = time.perf_counter()
+        try:
+            return self._ranked(q, texts, top_k, filter, exact)
+        finally:
+            metrics.search_duration.labels(how).observe(time.perf_counter() - started)
+            metrics.searches.labels(how).inc()
+
+    def _ranked(self, q, texts, top_k, filter, exact):
+        allowed = None
+        if filter:
+            allowed = self.matching(filter)
+            if not allowed:
+                return []
+        n = max(top_k, HYBRID_CANDIDATES)
+        found: dict[int, tuple[float, int]] = {}  # vector search: key -> (distance, chunk)
+        if q is not None:
+            for d, doc, chunk in self._search(q, n, filter, exact):
+                found[self.by_id[doc["doc_id"]]] = (float(d), chunk)
+        total: dict[int, float] = {}
+        per_field: dict[int, dict] = {}
+        terms = []
+        for field, text in texts:
+            field_terms = analyze(text)
+            terms.extend(field_terms)
+            for key, score in self.text_index(field).scores(field_terms, allowed).items():
+                total[key] = total.get(key, 0.0) + score
+                per_field.setdefault(key, {})[field] = score
+        if q is None:
+            ranked = top(total, top_k)
+        else:
+            ranked = fuse([list(found), [key for _, key in top(total, n)]], top_k)
+        out = []
+        for score, key in ranked:
+            doc = self.docs[key]
+            distance, chunk = found.get(key, (None, None))
+            if chunk is None:
+                chunk = _best_chunk(doc, terms)
+            out.append((doc, chunk, {"bm25": per_field.get(key, {}), "text": total.get(key), "distance": distance,
+                                     "fused": score if q is not None else None}))
+        return out
 
     def search(
         self, q: np.ndarray, top_k: int, filter: dict | None, exact: bool = False
@@ -1913,31 +2011,61 @@ class VectorStore:
         self._after_write(index)
 
     def query_vectors(
-        self, index: str, vector, top_k: int, filter: dict | None = None, exact: bool = False
+        self,
+        index: str,
+        vector,
+        top_k: int,
+        filter: dict | None = None,
+        exact: bool = False,
+        texts: list[tuple[str, str]] | None = None,
     ) -> tuple[str, list[dict]]:
         """(metric, [{"key", "distance", "metadata"}]) for the top_k closest
         vectors, closest first: exact, unless the index searches
         approximately and `exact` isn't set. Distance is 1 - cosine
-        similarity for "cosine", plain Euclidean distance for "euclidean"."""
+        similarity for "cosine", plain Euclidean distance for "euclidean".
+
+        With `texts` ([(metadata key, query text)]), a full-text search of
+        those metadata keys (BM25, see vectorstore.fulltext): ranked by the
+        BM25 scores summed, or, if `vector` is given too (it may be None),
+        a hybrid search ranked by Reciprocal Rank Fusion. Each match then
+        also has "scores": {"bm25": {key: score} for the keys it matched,
+        and for a hybrid search "fused"}, and its "distance" only if the
+        vector search found it.
+        """
         self._check_name(index)
-        q = np.asarray(vector, dtype=np.float32).reshape(1, -1)
-        if not np.isfinite(q).all():
-            raise ValueError("query vector must be finite (no NaN or infinity)")
+        q = None
+        if vector is not None:
+            q = np.asarray(vector, dtype=np.float32).reshape(1, -1)
+            if not np.isfinite(q).all():
+                raise ValueError("query vector must be finite (no NaN or infinity)")
+        elif not texts:
+            raise ValueError("a query needs a vector, texts, or both")
         if filter:
             validate_filter(filter)
         with self._lock:
             state = self._ensure(index).state
-            if q.shape[1] != state.dim:
-                raise ValueError(f"query vector must have the index's dimension, {state.dim}; got {q.shape[1]}")
-            if state.metric == "cosine":
-                if not row_norms(q).all():
-                    raise ValueError("an all-zero query vector has no direction for cosine distance")
-                q = unit_rows(q)
-            hits = state.search(q, top_k, filter, exact)
+            if q is not None:
+                if q.shape[1] != state.dim:
+                    raise ValueError(f"query vector must have the index's dimension, {state.dim}; got {q.shape[1]}")
+                if state.metric == "cosine":
+                    if not row_norms(q).all():
+                        raise ValueError("an all-zero query vector has no direction for cosine distance")
+                    q = unit_rows(q)
+            if texts:
+                found = state.ranked(q, list(texts), top_k, filter, exact)
+            else:
+                found = [(doc, chunk, {"distance": d}) for d, doc, chunk in state.search(q, top_k, filter, exact)]
             out = []
-            for d, doc, _ in hits:
-                dist = d / 2.0 if state.metric == "cosine" else float(np.sqrt(max(d, 0.0)))
-                out.append({"key": doc["doc_id"], "distance": dist, "metadata": _copy_metadata(doc["metadata"])})
+            for doc, _, scores in found:
+                hit = {"key": doc["doc_id"], "metadata": _copy_metadata(doc["metadata"])}
+                d = scores["distance"]
+                if d is not None:
+                    hit["distance"] = d / 2.0 if state.metric == "cosine" else float(np.sqrt(max(d, 0.0)))
+                if texts:
+                    hit["scores"] = {"bm25": scores["bm25"]}
+                    if scores["fused"] is not None:
+                        hit["scores"]["fused"] = scores["fused"]
+                out.append(hit)
             return state.metric, out
 
     # -- documents ------------------------------------------------------------
@@ -2124,10 +2252,17 @@ class VectorStore:
         raise IndexWriteConflictError("the matching documents kept changing; retry the delete")
 
     def search(
-        self, query: str, top_k: int = 5, index: str = DEFAULT_INDEX, filter: dict | None = None, exact: bool = False
+        self,
+        query: str,
+        top_k: int = 5,
+        index: str = DEFAULT_INDEX,
+        filter: dict | None = None,
+        exact: bool = False,
+        mode: str = "vector",
     ) -> list[str]:
-        """doc_ids of the top_k closest matching documents, closest first."""
-        return [r["doc_id"] for r in self.search_with_scores(query, top_k, index=index, filter=filter, exact=exact)]
+        """doc_ids of the top_k best matching documents, best first."""
+        return [r["doc_id"] for r in self.search_with_scores(query, top_k, index=index, filter=filter, exact=exact,
+                                                              mode=mode)]
 
     def search_with_scores(
         self,
@@ -2137,20 +2272,33 @@ class VectorStore:
         filter: dict | None = None,
         passages: bool = False,
         exact: bool = False,
+        mode: str = "vector",
     ) -> list[dict]:
-        """Top_k matches as [{"doc_id", "score", "metadata"}], closest first.
+        """Top_k matches as [{"doc_id", "score", "metadata"}], best first.
+
+        `mode` is how documents are matched:
+
+        - "vector" (the default): by meaning, comparing the query's
+          embedding with the documents'. `score` is cosine similarity (-1..1,
+          higher is closer): vectors are unit-normalised, so it is 1 - d/2
+          from FAISS's squared L2 distance d. On an exact index (the
+          default) these are the true top_k; on an approximate one, almost
+          always the same, unless `exact` asks for a full comparison (see
+          vectorstore.vectors).
+        - "keyword": by the query's words, ranked by BM25 (see
+          vectorstore.fulltext). `score` is the BM25 score (0 and up).
+          Documents sharing no word with the query don't match.
+        - "hybrid": both, fused by Reciprocal Rank Fusion. `score` is the
+          fused score, and "scores" has the parts: "vector" (cosine
+          similarity) if the vector search found the document, "keyword"
+          (BM25) if it shares words with the query.
 
         `filter` (see vectorstore.filters) restricts the search to documents
-        whose metadata matches. On an exact index (the default) these are
-        the true top_k among the matching documents; on an approximate one,
-        almost always the same, unless `exact` asks for a full comparison
-        (see vectorstore.vectors). `score` is cosine
-        similarity (-1..1, higher is closer): vectors are unit-normalised,
-        so it is 1 - d/2 from FAISS's squared L2 distance d. A long document
-        is split into chunks, and scores as its closest chunk; with
-        `passages`, each match also has "passage" (that chunk's text, or the
-        whole text of an unchunked document) and "span" ([start, end), its
-        characters in the text).
+        whose metadata matches. A long document is split into chunks, and
+        scores as its closest chunk; with `passages`, each match also has
+        "passage" (that chunk's text, or the whole text of an unchunked
+        document) and "span" ([start, end), its characters in the text). A
+        keyword match's passage is the chunk with most of the query's words.
         """
         if not 1 <= top_k <= MAX_TOP_K:
             raise ValueError(f"top_k must be between 1 and {MAX_TOP_K}")
@@ -2158,45 +2306,66 @@ class VectorStore:
         if filter:
             validate_filter(filter)
         return self.search_many([{"query": query, "top_k": top_k, "filter": filter, "passages": passages,
-                                   "exact": exact}], index=index)[0]
+                                   "exact": exact, "mode": mode}], index=index)[0]
 
     def search_many(self, queries: list[dict], index: str = DEFAULT_INDEX) -> list[list[dict]]:
         """Several searches of one index at once: each of `queries` is
-        {"query", and optionally "top_k", "filter", "passages", "exact"}, as
-        `search_with_scores` takes them. Returns each one's results, in
-        order. Faster than one by one: the queries are embedded in one call.
-        Everything is validated first, so one bad query fails them all."""
+        {"query", and optionally "top_k", "filter", "passages", "exact",
+        "mode"}, as `search_with_scores` takes them. Returns each one's
+        results, in order. Faster than one by one: the queries are embedded
+        in one call. Everything is validated first, so one bad query fails
+        them all."""
         self._check_name(index)
         if not 1 <= len(queries) <= MAX_BATCH_QUERIES:
             raise ValueError(f"a batch takes 1 to {MAX_BATCH_QUERIES} queries")
         reqs = []
         for i, q in enumerate(queries):
-            text, top_k = q.get("query"), q.get("top_k", 5)
+            text, top_k, mode = q.get("query"), q.get("top_k", 5), q.get("mode") or "vector"
             if not isinstance(text, str):
                 raise ValueError(f"query {i}: query must be a string")  # noqa: TRY004 -- API maps ValueError to 400
             require_unicode(text, f"query {i}")
             if isinstance(top_k, bool) or not isinstance(top_k, int) or not 1 <= top_k <= MAX_TOP_K:
                 raise ValueError(f"top_k must be between 1 and {MAX_TOP_K}")
+            if mode not in SEARCH_MODES:
+                raise ValueError(f"query {i}: mode must be one of {list(SEARCH_MODES)}")
             if q.get("filter"):
                 validate_filter(q["filter"])
-            reqs.append((text, top_k, q.get("filter") or None, bool(q.get("passages")), bool(q.get("exact"))))
+            reqs.append((text, top_k, q.get("filter") or None, bool(q.get("passages")), bool(q.get("exact")), mode))
+        embedded = [i for i, r in enumerate(reqs) if r[5] != "keyword"]
         model = self._index_model(index)
-        vectors = self._embed_many([r[0] for r in reqs], model)
+
+        def embed(model):
+            vecs = self._embed_many([reqs[i][0] for i in embedded], model) if embedded else None
+            return {i: vecs[n] for n, i in enumerate(embedded)}
+
+        vectors = embed(model)
         with self._lock:
             state = self._ensure(index).state
-        if state.model != model:  # re-created with another model since: embed again, once
+        if embedded and state.model != model:  # re-created with another model since: embed again, once
             model = state.model
-            vectors = self._embed_many([r[0] for r in reqs], model)
+            vectors = embed(model)
         with self._lock:
             state = self._ensure(index).state
-            if state.model != model:
+            if embedded and state.model != model:
                 raise IndexWriteConflictError(f"index {index!r} keeps being re-created; retry the search")
             out = []
-            for (_, top_k, flt, passages, exact), qv in zip(reqs, vectors):
+            for i, (text, top_k, flt, passages, exact, mode) in enumerate(reqs):
+                if mode == "vector":
+                    found = [(doc, chunk, {"distance": d}) for d, doc, chunk in
+                             state.search(vectors[i][None, :], top_k, flt, exact)]
+                else:
+                    found = state.ranked(vectors[i][None, :] if mode == "hybrid" else None, [(None, text)], top_k,
+                                         flt, exact)
                 hits = []
-                for d, doc, chunk in state.search(qv[None, :], top_k, flt, exact):
-                    hit = {"doc_id": doc["doc_id"], "score": float(1.0 - d / 2.0),
+                for doc, chunk, scores in found:
+                    hit = {"doc_id": doc["doc_id"], "score": _text_score(mode, scores),
                            "metadata": _copy_metadata(doc["metadata"])}
+                    if mode == "hybrid":
+                        hit["scores"] = {}
+                        if scores["distance"] is not None:
+                            hit["scores"]["vector"] = float(1.0 - scores["distance"] / 2.0)
+                        if scores["text"] is not None:
+                            hit["scores"]["keyword"] = float(scores["text"])
                     if passages:
                         start, end = doc["spans"][chunk] if "spans" in doc else (0, len(doc["text"]))
                         hit["passage"] = doc["text"][start:end]
@@ -2294,6 +2463,28 @@ def _collision(state: "_IndexState", doc_id: str, label: int) -> str | None:
     if doc is None and label in state.owner:
         doc = state.docs[state.owner[label][0]]
     return None if doc is None or doc["doc_id"] == doc_id else doc["doc_id"]
+
+
+def _text_score(mode: str, scores: dict) -> float:
+    """A text API match's "score": cosine similarity, BM25, or the fused score."""
+    if mode == "vector":
+        return float(1.0 - scores["distance"] / 2.0)
+    return float(scores["text"] if mode == "keyword" else scores["fused"])
+
+
+def _field_text(text: str, metadata: dict, field: str | None) -> str:
+    """A document's text in a full-text field: its text (None), or a metadata key's."""
+    return text if field is None else metadata_text(metadata.get(field))
+
+
+def _best_chunk(doc: dict, terms: list[str]) -> int:
+    """The chunk of `doc` holding most of the query's distinct `terms` (the first, on a tie)."""
+    spans = doc.get("spans")
+    if not spans or not terms:
+        return 0
+    wanted = set(terms)
+    counts = [len(wanted.intersection(analyze(doc["text"][a:b]))) for a, b in spans]
+    return counts.index(max(counts))
 
 
 def _copy_metadata(metadata: dict) -> dict:

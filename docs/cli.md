@@ -74,7 +74,7 @@ Embedding model: all-MiniLM-L6-v2
 ```
 
 - **The bulk file** is a JSON list of `{"doc_id", "text", "metadata"?}` objects. As with the API, one bad entry rejects the whole file and nothing is uploaded.
-- **`indexes create NAME --approximate`** creates an index searched through an HNSW graph, with optional `--m`, `--ef-construction` and `--ef-search` (see [Text API](text-api.md#indexes)). `search --exact` compares against every vector, even on an approximate index. `status` shows whether an approximate index's graph is ready.
+- **`indexes create NAME --approximate`** creates an index searched through an HNSW graph, with optional `--m`, `--ef-construction` and `--ef-search` (see [Text API](text-api.md#indexes)). `search --exact` compares against every vector, even on an approximate index. `search --mode keyword` matches by words (BM25), and `--mode hybrid` fuses that with the vector search (see [Text API](text-api.md#keyword-and-hybrid-search)). `status` shows whether an approximate index's graph is ready.
 - **`update-metadata --doc-id ID --metadata JSON [--merge]`** changes a document's metadata without embedding it again, and **`delete --filter JSON`** deletes every matching document; see [Text API](text-api.md#updating-metadata).
 - **`indexes create NAME --model MODEL`** picks the index's embedding model, and **`models`** lists them.
 - **`backup DIR`** and **`restore DIR`** (with `--index NAME`, `--replace`, `--dry-run`) copy indexes to a local directory and back; see [Operations](operations.md#backups).
