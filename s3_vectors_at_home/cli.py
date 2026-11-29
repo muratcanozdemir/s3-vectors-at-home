@@ -17,6 +17,7 @@ from vectorstore.core import (
     NameTakenError,
     client_from_env,
     get_store,
+    parse_expiry,
 )
 from vectorstore.embedding import (
     ModelUnavailableError,
@@ -34,7 +35,8 @@ def _json_arg(value: str, what: str):
 
 def cmd_upload(args):
     metadata = _json_arg(args.metadata, "metadata") if args.metadata else None
-    get_store().add_document(args.doc_id, args.text, metadata, index=args.index)
+    expiry = parse_expiry(args.expires_at, args.ttl)
+    get_store().add_document(args.doc_id, args.text, metadata, index=args.index, expires_at=expiry)
     print(f"Uploaded {args.doc_id}")
 
 
@@ -44,9 +46,11 @@ def cmd_bulk_upload(args):
     if not isinstance(docs, list) or not all(
         isinstance(d, dict) and "doc_id" in d and "text" in d for d in docs
     ):
-        raise ValueError("bulk file must be a JSON list of {doc_id, text[, metadata]} objects")
+        raise ValueError("bulk file must be a JSON list of {doc_id, text[, metadata, expires_at, ttl_seconds]} objects")
     try:
-        count = get_store().add_documents(((d["doc_id"], d["text"], d.get("metadata")) for d in docs), index=args.index)
+        entries = [(d["doc_id"], d["text"], d.get("metadata"), parse_expiry(d.get("expires_at"), d.get("ttl_seconds")))
+                   for d in docs]
+        count = get_store().add_documents(entries, index=args.index)
     except ValueError as e:
         raise ValueError(f"{e} (nothing was uploaded)") from None
     print(f"Bulk uploaded {count} documents.")
@@ -55,7 +59,8 @@ def cmd_bulk_upload(args):
 def cmd_search(args):
     flt = _json_arg(args.filter, "filter") if args.filter else None
     store = get_store()
-    how = {"index": args.index, "filter": flt, "exact": args.exact, "mode": args.mode, "rerank": args.rerank}
+    how = {"index": args.index, "filter": flt, "exact": args.exact, "mode": args.mode, "rerank": args.rerank,
+           "min_score": args.min_score, "offset": args.offset}
     if args.passages:
         for r in store.search_with_scores(args.query, args.top_k, passages=True, **how):
             print(f"{r['score']:.4f}  {r['doc_id']}  [{r['span'][0]}:{r['span'][1]}]")
@@ -65,6 +70,16 @@ def cmd_search(args):
             print(f"{r['score']:.4f}  {r['doc_id']}")
     else:
         print("Matches:", store.search(args.query, args.top_k, **how))
+
+
+def cmd_facets(args):
+    flt = _json_arg(args.filter, "filter") if args.filter else None
+    got = get_store().facets(args.field, index=args.index, filter=flt, limit=args.limit)
+    print(f"Documents: {got['documents']}")
+    for field, values in got["facets"].items():
+        print(f"{field}:")
+        for v in values:
+            print(f"  {v['count']:>8}  {json.dumps(v['value'])}")
 
 
 def cmd_get(args):
@@ -231,6 +246,9 @@ def main():
     up.add_argument("--doc-id", required=True)
     up.add_argument("--text", required=True)
     up.add_argument("--metadata", help='JSON object, e.g. \'{"lang": "en", "year": 2024}\'')
+    expiry = up.add_mutually_exclusive_group()
+    expiry.add_argument("--ttl", type=float, metavar="SECONDS", help="delete the document this many seconds from now")
+    expiry.add_argument("--expires-at", metavar="TIME", help="delete the document then: ISO 8601 (UTC without a zone)")
     up.set_defaults(func=cmd_upload)
 
     bup = subp.add_parser("bulk-upload", parents=[index_opt], help="Bulk upload from JSON file")
@@ -247,7 +265,15 @@ def main():
     s.add_argument("--mode", choices=["vector", "keyword", "hybrid"], default="vector",
                    help="vector: by meaning (default); keyword: by words (BM25); hybrid: both, fused")
     s.add_argument("--rerank", action="store_true", help="Re-order the best 50 matches with a cross-encoder")
+    s.add_argument("--min-score", type=float, help="Leave out matches scoring below this")
+    s.add_argument("--offset", type=int, default=0, help="Skip this many of the best matches first (paging)")
     s.set_defaults(func=cmd_search)
+
+    fc = subp.add_parser("facets", parents=[index_opt], help="Count the most common values of metadata fields")
+    fc.add_argument("--field", action="append", required=True, help="a metadata key; repeat for more")
+    fc.add_argument("--filter", help="count only the documents matching this filter (JSON)")
+    fc.add_argument("--limit", type=int, default=10, help="values per field (default 10)")
+    fc.set_defaults(func=cmd_facets)
 
     g = subp.add_parser("get", parents=[index_opt], help="Get a document by id")
     g.add_argument("--doc-id", required=True)

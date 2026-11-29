@@ -63,6 +63,9 @@ OPERATIONS = {
     "ListVectors": "list_vectors",
     "DeleteVectors": "delete_vectors",
     "QueryVectors": "query_vectors",
+    "PutVectorBucketDefaultIndexMode": "put_vector_bucket_default_index_mode",
+    "UpdateIndexMode": "update_index_mode",
+    "UpdateMetadataConfiguration": "update_metadata_configuration",
 }
 
 # In the service model but not implemented: answered with a clear error
@@ -71,9 +74,6 @@ UNSUPPORTED = [
     "PutVectorBucketPolicy",
     "GetVectorBucketPolicy",
     "DeleteVectorBucketPolicy",
-    "PutVectorBucketDefaultIndexMode",
-    "UpdateIndexMode",
-    "UpdateMetadataConfiguration",
 ]
 
 

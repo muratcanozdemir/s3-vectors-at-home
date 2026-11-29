@@ -427,6 +427,25 @@ def test_unsupported_operations_say_so(s3v):
     assert _code(e) == "ValidationException" and "not supported" in e.value.response["Error"]["Message"]
 
 
+def test_index_mode_and_metadata_configuration_through_the_sdk(s3v):
+    bucket = _bucket(s3v)
+    index = _index(s3v, bucket, dim=2)
+    assert s3v.get_vector_bucket(vectorBucketName=bucket)["vectorBucket"]["defaultIndexMode"] == "ENHANCED"
+    assert s3v.get_index(vectorBucketName=bucket, indexName=index)["index"]["indexMode"] == "ENHANCED"
+    s3v.put_vector_bucket_default_index_mode(vectorBucketName=bucket, defaultIndexMode="ENHANCED")
+    s3v.update_index_mode(vectorBucketName=bucket, indexName=index, indexMode="ENHANCED")
+    with pytest.raises(ClientError) as e:  # a bucket created now can't use CLASSIC
+        s3v.update_index_mode(vectorBucketName=bucket, indexName=index, indexMode="CLASSIC")
+    assert _code(e) == "ValidationException"
+    got = s3v.update_metadata_configuration(vectorBucketName=bucket, indexName=index,
+                                            add={"textSearchConfigurations": [{"metadataKey": "body"}]})
+    assert got["indexArn"].endswith(f"/index/{index}")
+    mcfg = s3v.get_index(vectorBucketName=bucket, indexName=index)["index"]["metadataConfiguration"]
+    assert mcfg["textSearchConfigurations"] == [{"metadataKey": "body", "status": "ACTIVE"}]
+    s3v.update_metadata_configuration(vectorBucketName=bucket, indexName=index,
+                                      delete={"textSearchConfigurations": [{"metadataKey": "body"}]})
+
+
 # -- storage -------------------------------------------------------------------------
 
 

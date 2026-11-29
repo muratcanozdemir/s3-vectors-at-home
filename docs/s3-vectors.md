@@ -157,13 +157,39 @@ s3v.delete_vector_bucket(vectorBucketName="manuals")
 - **Status:** a key's word index is built on its first search, in moments, so `GetIndex` always reports `ACTIVE`.
 - **Values:** a key's text is its string value, or the strings of a list. Numbers and booleans aren't searchable.
 
+### Index modes and metadata configuration
+
+- **Modes:** every index has an `indexMode`, `ENHANCED` or `CLASSIC`, that `GetIndex` reports. On AWS, `ENHANCED` applies filters before the vector search and `CLASSIC` during it. Here filters are always exact, so both search the same. The rules are the same as on AWS:
+    - full-text and hybrid search, and metadata configuration updates, need `ENHANCED`;
+    - `CLASSIC` is only for indexes in buckets created before September 30, 2026, which here means none made since;
+    - `queryMode: CLASSIC` is refused on an `ENHANCED` index.
+- **`UpdateIndexMode`** changes one index's mode. **`PutVectorBucketDefaultIndexMode`** sets the mode of the bucket's new indexes; `GetVectorBucket` reports it as `defaultIndexMode` (default `ENHANCED`).
+- **`UpdateMetadataConfiguration`** adds text search configurations to an index, or deletes them: one or the other per call. An added key is searchable at once, with its word index built on its first search.
+
+```python
+import boto3
+
+s3v = boto3.client("s3vectors", endpoint_url="http://localhost:8000", region_name="us-east-1",
+                   aws_access_key_id="any", aws_secret_access_key="any")
+s3v.create_vector_bucket(vectorBucketName="notes")
+s3v.create_index(vectorBucketName="notes", indexName="memo", dataType="float32", dimension=2,
+                 distanceMetric="cosine")
+s3v.update_metadata_configuration(vectorBucketName="notes", indexName="memo",
+                                  add={"textSearchConfigurations": [{"metadataKey": "body", "language": "en"}]})
+index = s3v.get_index(vectorBucketName="notes", indexName="memo")["index"]
+assert index["indexMode"] == "ENHANCED"
+assert index["metadataConfiguration"]["textSearchConfigurations"][0]["metadataKey"] == "body"
+s3v.delete_index(vectorBucketName="notes", indexName="memo")
+s3v.delete_vector_bucket(vectorBucketName="notes")
+```
+
 ## Supported operations
 
 | Area | Operations |
 |---|---|
 | Vector buckets | `CreateVectorBucket`, `GetVectorBucket`, `ListVectorBuckets`, `DeleteVectorBucket` |
 | Tags | `TagResource`, `UntagResource`, `ListTagsForResource`, and `tags` on `CreateVectorBucket` and `CreateIndex` |
-| Indexes | `CreateIndex`, `GetIndex`, `ListIndexes`, `DeleteIndex` |
+| Indexes | `CreateIndex`, `GetIndex`, `ListIndexes`, `DeleteIndex`, `UpdateIndexMode`, `UpdateMetadataConfiguration`, `PutVectorBucketDefaultIndexMode` |
 | Vectors | `PutVectors`, `GetVectors`, `ListVectors` (including parallel `segmentCount`/`segmentIndex` listing), `DeleteVectors`, `QueryVectors` (vector, full-text and hybrid) |
 
 - **Request and response shapes, limits and error codes** follow the service model.
@@ -196,7 +222,7 @@ s3v.delete_vector_bucket(vectorBucketName="manuals")
 These are answered with a clear `ValidationException`:
 
 - KMS encryption;
-- bucket policies, and index-mode or metadata-configuration updates.
+- bucket policies.
 
 Tags are stored and returned, and they're kept in [backups](operations.md#backups), but nothing else uses them. There's no tag-based access control or billing here.
 

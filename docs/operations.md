@@ -227,6 +227,7 @@ scrape_configs:
 | `s3vah_graph_loads_total` | `result` (`used`, `missing`, `stale`, `damaged`, `unreadable`) | What became of the saved graph when an approximate index was loaded. Anything but `used` means a build. |
 | `s3vah_object_store_requests_total`, `s3vah_object_store_request_seconds` | `operation` (`get`, `put`, `head`, `delete`), `result` (`ok`, `not_found`, `conflict`, `error`) | Requests to MinIO, and how they ended. |
 | `s3vah_model_loads_total` | `model` | Embedding models loaded into memory. |
+| `s3vah_expired_documents_total` | | Documents dropped from memory because their [expiry](text-api.md#expiring-documents) passed, counted by each worker. |
 | `s3vah_rerank_seconds` | `model` | Time to [re-rank](text-api.md#re-ranking) one search's candidates. |
 | `s3vah_embedding_requests_total` | `model`, `result` (`ok`, `retried`, `failed`) | Requests to [remote embedding models](configuration.md#remote-models). Retries mean the endpoint is busy or flaky; failures reached a client as a 503. |
 | `s3vah_build_info` | `version` | Always 1; which release is running. |

@@ -1,8 +1,10 @@
 import contextlib
 import gc
 import hashlib
+import heapq
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -66,6 +68,11 @@ MAX_PAGE_SIZE = 1000
 MAX_BATCH_QUERIES = 100
 # How the text API matches a query: by embedding, by words (BM25), or both.
 SEARCH_MODES = ("vector", "keyword", "hybrid")
+# A document's expiry (unix seconds), kept with its metadata under a key no
+# caller can use ("$" keys are refused), and hidden from callers.
+EXPIRES_KEY = "$expires_at"
+MAX_FACET_FIELDS = 20
+MAX_FACET_VALUES = 1000
 # Index names: 1-63 of [a-z0-9-], not starting or ending with "-".
 _INDEX_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
@@ -503,8 +510,8 @@ class _IndexState:
     of it: None is the document text, any other name a metadata key.
     """
 
-    __slots__ = ("_filter_entries", "_text_entries", "_vector_bytes", "by_id", "dim", "docs", "filters", "metric",
-                 "model", "nbytes", "owner", "raw", "texts", "vectors")
+    __slots__ = ("_filter_entries", "_text_entries", "_vector_bytes", "by_id", "dim", "docs", "expiring", "filters",
+                 "metric", "model", "nbytes", "owner", "raw", "texts", "vectors")
 
     def __init__(self, dim: int, metric: str = "cosine", raw: bool = False, vectors=None):
         # Vectors are compared by squared L2 distance. For "cosine" they are
@@ -520,6 +527,7 @@ class _IndexState:
         self.owner: dict[int, tuple[int, int]] = {}
         self.filters: FilterIndex | None = None
         self.texts: dict[str | None, TextIndex] = {}
+        self.expiring: list[tuple[float, int]] = []  # a heap of (expires_at, document id); stale entries skipped
         self.model: str | None = None  # a text index's embedding model
         # Estimated memory held, kept up to date by `apply` (see `_batch_bytes`).
         self.nbytes = 0
@@ -605,6 +613,9 @@ class _IndexState:
         if filters is not None:
             for rec in upserts:
                 filters.add(keys[rec[1]], rec[3])
+        for rec in upserts:
+            if EXPIRES_KEY in rec[3]:
+                heapq.heappush(self.expiring, (rec[3][EXPIRES_KEY], keys[rec[1]]))
         for field, text_index in self.texts.items():
             for rec in upserts:
                 text_index.add(keys[rec[1]], _field_text(rec[2], rec[3], field))
@@ -618,11 +629,29 @@ class _IndexState:
             return
         self.vectors.add(searchable, label_array)
 
-    def matching(self, filter: dict) -> set[int]:
-        """Ids of the documents whose metadata matches `filter`."""
+    def expire(self, now: float) -> int:
+        """Drop the documents whose expiry has passed, here in memory (as if
+        deleted: every worker drops them at the same time, and compaction
+        removes them for good). Returns how many. Cheap when none are due."""
+        expiring, gone = self.expiring, {}
+        while expiring and expiring[0][0] <= now:
+            at, key = heapq.heappop(expiring)
+            doc = self.docs.get(key)
+            if doc is not None and doc["metadata"].get(EXPIRES_KEY) == at:  # not replaced since
+                gone[doc["doc_id"]] = (None, doc["doc_id"], None, None, None, None)
+        if gone:
+            self.apply(gone)
+            metrics.expired_documents.inc(len(gone))
+        return len(gone)
+
+    def filter_index(self) -> FilterIndex:
         if self.filters is None:
             self.filters = FilterIndex(self.docs, metadata=lambda doc: doc["metadata"])
-        selected = self.filters.select(filter)
+        return self.filters
+
+    def matching(self, filter: dict) -> set[int]:
+        """Ids of the documents whose metadata matches `filter`."""
+        selected = self.filter_index().select(filter)
         self._count_filter_bytes()
         return selected
 
@@ -1590,6 +1619,8 @@ class VectorStore:
         for _ in range(INDEX_WRITE_ATTEMPTS):
             cached = self._load(name, stale)
             if cached is not None:
+                if cached.state.expiring:
+                    cached.state.expire(time.time())
                 return cached
             stale = False
             initial = self._initial_records(name)
@@ -1878,6 +1909,9 @@ class VectorStore:
         except _SegmentMissing:
             return False  # merged away by someone else meanwhile
         is_full = i == 0
+        now = time.time()
+        latest = {d: (r[0], d, None, None, None, None) if r[3] and r[3].get(EXPIRES_KEY, now + 1) <= now else r
+                  for d, r in latest.items()}  # expired: deleted (a tombstone hides older versions)
         if is_full:  # nothing older remains for a tombstone to hide
             latest = {d: r for d, r in latest.items() if r[2] is not None}
         first_seq, last_seq = min(e["first_seq"] for e in merged), max(e["last_seq"] for e in merged)
@@ -2132,7 +2166,8 @@ class VectorStore:
                 break
             for i in range(0, len(todo), batch_size):
                 part = todo[i: i + batch_size]
-                self.add_documents([(d, snapshot[d][0], _copy_metadata(snapshot[d][1])) for d in part], index=target)
+                self.add_documents([(d, snapshot[d][0], _copy_metadata(snapshot[d][1]),
+                                     snapshot[d][1].get(EXPIRES_KEY)) for d in part], index=target)
                 copied.update((d, snapshot[d]) for d in part)
                 if progress is not None:
                     progress(len(copied), len(snapshot))
@@ -2325,14 +2360,21 @@ class VectorStore:
 
     # -- documents ------------------------------------------------------------
 
-    def add_document(self, doc_id: str, text: str, metadata: dict | None = None, index: str = DEFAULT_INDEX):
-        """Add a new document, or replace the text, metadata and vector of an existing one."""
-        self.add_documents([(doc_id, text, metadata)], index=index)
+    def add_document(self, doc_id: str, text: str, metadata: dict | None = None, index: str = DEFAULT_INDEX,
+                     expires_at: float | None = None):
+        """Add a new document, or replace the text, metadata and vector of an
+        existing one. `expires_at` (unix seconds; see parse_expiry) deletes
+        it then."""
+        self.add_documents([(doc_id, text, metadata, expires_at)], index=index)
 
     def add_documents(self, docs, index: str = DEFAULT_INDEX) -> int:
         """Add or replace many documents with one embed call and one index write.
 
-        `docs` is an iterable of (doc_id, text) or (doc_id, text, metadata).
+        `docs` is an iterable of (doc_id, text), (doc_id, text, metadata) or
+        (doc_id, text, metadata, expires_at). A document with an expiry
+        (unix seconds) is gone once it passes: every worker stops returning
+        it then, and compaction removes it from storage. Replacing it
+        without one makes it permanent again.
         Everything is validated before anything is written, so one bad
         document rejects the whole batch. If a doc_id appears more than once,
         the last occurrence wins. Returns the number of distinct documents
@@ -2341,12 +2383,19 @@ class VectorStore:
         index = self._resolve(index)
         batch: dict[str, tuple[str, dict]] = {}
         for doc in docs:
-            doc_id, text, metadata = (*doc, None) if len(doc) == 2 else doc
+            doc_id, text, metadata, expires_at = (*doc, None, None, None)[:4]
             validate_doc_id(doc_id)
             if not isinstance(text, str):
                 raise ValueError(f"text for {doc_id!r} must be a string")  # noqa: TRY004 -- API maps ValueError to 400
             require_unicode(text, f"text for {doc_id!r}")
-            batch[doc_id] = (text, validate_metadata(metadata))
+            metadata = validate_metadata(metadata)
+            if expires_at is not None:
+                if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)) or not (
+                    0 < expires_at < 1e11
+                ):
+                    raise ValueError(f"expires_at for {doc_id!r} must be unix seconds")
+                metadata[EXPIRES_KEY] = float(expires_at)
+            batch[doc_id] = (text, metadata)
         if not batch:
             return 0
         doc_ids = list(batch)
@@ -2395,7 +2444,8 @@ class VectorStore:
             state = self._ensure(index).state
             page = sorted(state.by_id)[skip: skip + limit]
             return [
-                {"doc_id": d, "text_preview": doc["text"][:64], "metadata": _copy_metadata(doc["metadata"])}
+                {"doc_id": d, "text_preview": doc["text"][:64], "metadata": _copy_metadata(doc["metadata"]),
+                 **_expiry_out(doc["metadata"])}
                 for d in page
                 for doc in (state.docs[state.by_id[d]],)
             ]
@@ -2448,13 +2498,16 @@ class VectorStore:
                 doc = state.docs[key]
                 seen = (doc["text"], doc["metadata"], doc.get("spans"))
                 if merge:
-                    patched = dict(doc["metadata"])
+                    patched = _copy_metadata(doc["metadata"])
                     for k, v in metadata.items():
                         if v is None:
                             patched.pop(k, None)
                         else:
                             patched[k] = v
                     new_metadata = validate_metadata(patched)
+                expiry = doc["metadata"].get(EXPIRES_KEY)  # kept: it isn't metadata to callers
+                if expiry is not None:
+                    new_metadata = {**new_metadata, EXPIRES_KEY: expiry}
                 model = state.model
                 vectors = None
                 if state.raw:
@@ -2527,10 +2580,13 @@ class VectorStore:
         exact: bool = False,
         mode: str = "vector",
         rerank: bool | str = False,
+        min_score: float | None = None,
+        offset: int = 0,
     ) -> list[str]:
         """doc_ids of the top_k best matching documents, best first."""
         return [r["doc_id"] for r in self.search_with_scores(query, top_k, index=index, filter=filter, exact=exact,
-                                                              mode=mode, rerank=rerank)]
+                                                              mode=mode, rerank=rerank, min_score=min_score,
+                                                              offset=offset)]
 
     def search_with_scores(
         self,
@@ -2542,8 +2598,15 @@ class VectorStore:
         exact: bool = False,
         mode: str = "vector",
         rerank: bool | str = False,
+        min_score: float | None = None,
+        offset: int = 0,
     ) -> list[dict]:
         """Top_k matches as [{"doc_id", "score", "metadata"}], best first.
+
+        `offset` skips that many of the best matches first, for paging
+        (offset + top_k at most MAX_TOP_K). `min_score` drops matches
+        scoring below it (on the final score: after re-ranking, the
+        reranker's), so fewer than top_k can come back.
 
         `mode` is how documents are matched:
 
@@ -2582,12 +2645,13 @@ class VectorStore:
         if filter:
             validate_filter(filter)
         return self.search_many([{"query": query, "top_k": top_k, "filter": filter, "passages": passages,
-                                   "exact": exact, "mode": mode, "rerank": rerank}], index=index)[0]
+                                   "exact": exact, "mode": mode, "rerank": rerank, "min_score": min_score,
+                                   "offset": offset}], index=index)[0]
 
     def search_many(self, queries: list[dict], index: str = DEFAULT_INDEX) -> list[list[dict]]:
         """Several searches of one index at once: each of `queries` is
         {"query", and optionally "top_k", "filter", "passages", "exact",
-        "mode", "rerank"}, as `search_with_scores` takes them. Returns each
+        "mode", "rerank", "min_score", "offset"}, as `search_with_scores` takes them. Returns each
         one's results, in order. Faster than one by one: the queries are
         embedded in one call. Everything is validated first, so one bad
         query fails them all."""
@@ -2613,9 +2677,17 @@ class VectorStore:
                 if not isinstance(rerank, str):
                     raise ValueError(f"query {i}: rerank must be true, false or a reranker's name")
                 reranker_spec(rerank)
+            offset, min_score = q.get("offset") or 0, q.get("min_score")
+            if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+                raise ValueError(f"query {i}: offset must be a whole number, 0 or more")
+            if offset + top_k > MAX_TOP_K:
+                raise ValueError(f"query {i}: offset + top_k must be at most {MAX_TOP_K}")
+            if min_score is not None and (isinstance(min_score, bool) or not isinstance(min_score, (int, float))
+                                          or not math.isfinite(min_score)):
+                raise ValueError(f"query {i}: min_score must be a number")
             reqs.append({"text": text, "top_k": top_k, "filter": q.get("filter") or None,
                          "passages": bool(q.get("passages")), "exact": bool(q.get("exact")), "mode": mode,
-                         "rerank": rerank})
+                         "rerank": rerank, "offset": offset, "min_score": min_score})
         embedded = [i for i, r in enumerate(reqs) if r["mode"] != "keyword"]
         model = self._index_model(index)
 
@@ -2636,7 +2708,8 @@ class VectorStore:
             out = []
             for i, r in enumerate(reqs):
                 mode = r["mode"]
-                k = max(r["top_k"], self._rerank_candidates) if r["rerank"] else r["top_k"]
+                wanted = r["offset"] + r["top_k"]
+                k = max(wanted, self._rerank_candidates) if r["rerank"] else wanted
                 if mode == "vector":
                     found = [(doc, chunk, {"distance": d}) for d, doc, chunk in
                              state.search(vectors[i][None, :], k, r["filter"], r["exact"])]
@@ -2663,7 +2736,10 @@ class VectorStore:
         # milliseconds, so outside the lock.
         for r, hits in zip(reqs, out):
             if r["rerank"]:
-                hits[:] = self._rerank(r["rerank"], r["text"], hits, r["mode"], r["top_k"])
+                hits[:] = self._rerank(r["rerank"], r["text"], hits, r["mode"], r["offset"] + r["top_k"])
+            del hits[: r["offset"]]
+            if r["min_score"] is not None:
+                hits[:] = [h for h in hits if h["score"] >= r["min_score"]]
             if r["rerank"] and not r["passages"]:
                 for hit in hits:
                     del hit["passage"], hit["span"]
@@ -2682,6 +2758,34 @@ class VectorStore:
             hit["score"] = rel
         order = sorted(range(len(hits)), key=lambda j: -hits[j]["score"])  # stable: ties keep the search's order
         return [hits[j] for j in order[:top_k]]
+
+    def facets(self, fields: list[str], index: str = DEFAULT_INDEX, filter: dict | None = None,
+               limit: int = 10) -> dict:
+        """The most common values of each metadata field in `fields`, among
+        the documents matching `filter` (default: all): {"documents": how
+        many matched, "facets": {field: [{"value", "count"}], most documents
+        first}}. A list counts each of its elements; `limit` values per
+        field (1 to MAX_FACET_VALUES)."""
+        if not isinstance(fields, list) or not 1 <= len(fields) <= MAX_FACET_FIELDS:
+            raise ValueError(f"fields must be a list of 1 to {MAX_FACET_FIELDS} metadata keys")
+        for f in fields:
+            if not isinstance(f, str) or not f or f.startswith("$"):
+                raise ValueError(f"field {f!r} isn't a metadata key")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_FACET_VALUES:
+            raise ValueError(f"limit must be between 1 and {MAX_FACET_VALUES}")
+        if filter:
+            validate_filter(filter)
+        index = self._resolve(index)
+        with self._lock:
+            state = self._ensure(index).state
+            allowed = state.matching(filter) if filter else None
+            fi = state.filter_index()
+            counts = {f: fi.counts(f, allowed, limit) for f in dict.fromkeys(fields)}
+            state._count_filter_bytes()
+            return {
+                "documents": len(state.docs) if allowed is None else len(allowed),
+                "facets": {f: [{"value": v, "count": n} for v, n in c] for f, c in counts.items()},
+            }
 
     def count_documents(self, index: str = DEFAULT_INDEX) -> int:
         index = self._resolve(index)
@@ -2808,12 +2912,52 @@ def _best_chunk(doc: dict, terms: list[str]) -> int:
 
 def _copy_metadata(metadata: dict) -> dict:
     # Values are scalars or lists of scalars, so copying the lists makes
-    # this a full copy: callers can't reach into the cached state.
-    return {k: list(v) if isinstance(v, list) else v for k, v in metadata.items()}
+    # this a full copy: callers can't reach into the cached state. A
+    # document's expiry isn't part of its metadata to callers.
+    return {k: list(v) if isinstance(v, list) else v for k, v in metadata.items() if k != EXPIRES_KEY}
+
+
+def _expiry_out(metadata: dict) -> dict:
+    """{"expires_at": ISO 8601 UTC} for a document that expires, else {}."""
+    at = metadata.get(EXPIRES_KEY)
+    if at is None:
+        return {}
+    return {"expires_at": datetime.fromtimestamp(at, UTC).isoformat(timespec="seconds").replace("+00:00", "Z")}
+
+
+def parse_expiry(expires_at=None, ttl_seconds=None, now: float | None = None) -> float | None:
+    """A document's expiry as unix seconds, from `expires_at` (unix seconds,
+    or an ISO 8601 time; without a zone, UTC) or `ttl_seconds` from now.
+    ValueError for both, a time not in the future, or a malformed one."""
+    if expires_at is None and ttl_seconds is None:
+        return None
+    if expires_at is not None and ttl_seconds is not None:
+        raise ValueError("give expires_at or ttl_seconds, not both")
+    now = time.time() if now is None else now
+    if ttl_seconds is not None:
+        if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)) or ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be a positive number")
+        return now + float(ttl_seconds)
+    if isinstance(expires_at, str):
+        try:
+            when = datetime.fromisoformat(expires_at)
+        except ValueError:
+            raise ValueError(f"expires_at {expires_at!r} isn't an ISO 8601 time") from None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        at = when.timestamp()
+    elif isinstance(expires_at, (int, float)) and not isinstance(expires_at, bool):
+        at = float(expires_at)
+    else:
+        raise ValueError("expires_at must be unix seconds or an ISO 8601 time")  # noqa: TRY004 -- a 400
+    if not at > now:
+        raise ValueError("expires_at must be in the future")
+    return at
 
 
 def _public(doc: dict) -> dict:
-    return {"doc_id": doc["doc_id"], "text": doc["text"], "metadata": _copy_metadata(doc["metadata"])}
+    return {"doc_id": doc["doc_id"], "text": doc["text"], "metadata": _copy_metadata(doc["metadata"]),
+            **_expiry_out(doc["metadata"])}
 
 
 def _normalize_etag(etag: str | None) -> str:

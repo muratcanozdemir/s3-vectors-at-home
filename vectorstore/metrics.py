@@ -67,6 +67,9 @@ embedding_requests = Counter(
     "Requests to remote embedding endpoints, by model and result (ok, retried, failed).",
     ["model", "result"],
 )
+expired_documents = Counter(
+    "s3vah_expired_documents_total", "Documents dropped from memory because their expiry passed (see expires_at).",
+)
 rerank_duration = Histogram(
     "s3vah_rerank_seconds", "Time to re-rank one search's candidates with a cross-encoder.",
     ["model"], buckets=_BUCKETS,

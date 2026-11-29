@@ -82,6 +82,7 @@ A bulk upload is all-or-nothing on validation: every document is checked first, 
 - **`doc_id`:** a non-empty string of up to 512 characters, without `/`.
 - **`text`:** any string, stored in full. A text longer than the model's 256-token window is split into chunks, and all of it is searchable; see [Long documents](#long-documents).
 - **`metadata`:** a flat object of up to 32 keys and 4 KB. Values are strings, numbers, booleans, or lists of those. Metadata is optional.
+- **`expires_at` or `ttl_seconds`** (optional) delete the document at a time or after a while; see [Expiring documents](#expiring-documents).
 
 ## Searching
 
@@ -112,6 +113,39 @@ curl -sf -X POST localhost:8000/indexes/papers/search -H 'content-type: applicat
 ```
 
 The filter language is in [Filters](filters.md).
+
+**Paging and minimum scores.** `offset` skips that many of the best matches, so `offset: 10, top_k: 10` is the second page of ten. `offset + top_k` can be up to 1000. `min_score` leaves out matches scoring below it, so fewer than `top_k` can come back. It applies to the final score: cosine similarity, BM25 or the fused score depending on the [mode](#keyword-and-hybrid-search), or the reranker's relevance with [`rerank`](#re-ranking). Both work in batches too.
+
+```bash
+curl -sf -X POST localhost:8000/indexes/papers/search -H 'content-type: application/json' \
+  -d '{"query": "neural networks for pictures", "top_k": 1, "offset": 1}' | jq -e '.matches == ["vit"]'
+curl -sf -X POST localhost:8000/indexes/papers/search -H 'content-type: application/json' \
+  -d '{"query": "neural networks for pictures", "top_k": 5, "min_score": 0.537}' | jq -e '.matches == ["resnet"]'
+```
+
+## Facets
+
+`POST /facets` counts the most common values of metadata fields, among every document or those a [filter](filters.md) matches. Use it to show filter choices with their counts next to search results.
+
+```bash
+curl -sf -X POST localhost:8000/indexes/papers/facets -H 'content-type: application/json' \
+  -d '{"fields": ["tags", "year"], "filter": {"year": {"$gte": 2016}}, "limit": 2}' \
+  | jq -e '.documents == 3 and .facets.tags == [{"value": "transformers", "count": 2}, {"value": "graphs", "count": 1}]'
+```
+
+```json
+{
+  "documents": 3,
+  "facets": {
+    "tags": [{"value": "transformers", "count": 2}, {"value": "graphs", "count": 1}],
+    "year": [{"value": 2016, "count": 1}, {"value": 2017, "count": 1}]
+  }
+}
+```
+
+- **Counts:** `documents` is how many documents matched. Each field lists its values with the number of documents that have each, most first, then by value. A list counts once per element, so `tags` counts can add up to more than `documents`.
+- **Limits:** 1–20 `fields`, and `limit` (default 10, up to 1,000) values per field.
+- **Cost:** it reads the same in-memory index as filters, one field at a time: about as fast as a filtered search.
 
 ## Keyword and hybrid search
 
@@ -280,6 +314,26 @@ curl -sf -X POST localhost:8000/indexes/papers/documents/delete -H 'content-type
 
 - **Empty filters** are refused with a 400. To delete everything, delete the index.
 - **Concurrent writes:** a document that another writer changes at the same moment is deleted only if its new version still matches.
+
+## Expiring documents
+
+A document uploaded with `ttl_seconds` (from now) or `expires_at` (an ISO 8601 time, UTC if it has no zone, or unix seconds) is deleted when that time comes. Use it for sessions, caches or anything else that shouldn't pile up.
+
+```bash
+curl -sf -X POST localhost:8000/indexes/papers/upload -H 'content-type: application/json' \
+  -d '{"doc_id": "note", "text": "reading list for this week", "ttl_seconds": 604800}'
+curl -sf localhost:8000/indexes/papers/document/note | jq -e '.expires_at | endswith("Z")'
+curl -sf -X POST localhost:8000/indexes/papers/upload/bulk -H 'content-type: application/json' \
+  -d '{"docs": [{"doc_id": "event", "text": "workshop on graph networks", "expires_at": "2099-06-30T18:00:00Z"}]}'
+curl -sf -X DELETE localhost:8000/indexes/papers/document/note
+curl -sf -X DELETE localhost:8000/indexes/papers/document/event
+```
+
+- **When it's gone:** at its expiry, every worker stops returning it: searches, facets, gets, lists and counts. Storage keeps it until the next [compaction](#status-and-compaction) that reaches its segment, which then drops it for good.
+- **Shown:** `GET /document` and `GET /documents` give `expires_at` (UTC) for a document that has one. It isn't part of the metadata, and can't be filtered on.
+- **Changing it:** uploading the document again sets a new expiry, or none. Updating its metadata keeps it.
+- **Clocks:** each worker uses its own clock, so keep them in sync (NTP).
+- **Reindexing and backups** keep expiries. `s3vah_expired_documents_total` counts expired documents as each worker drops them.
 
 ## Embedding models
 

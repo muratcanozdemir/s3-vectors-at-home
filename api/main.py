@@ -13,6 +13,8 @@ from vectorstore import logs, metrics
 from vectorstore.core import (
     DEFAULT_INDEX,
     MAX_BATCH_QUERIES,
+    MAX_FACET_FIELDS,
+    MAX_FACET_VALUES,
     MAX_PAGE_SIZE,
     MAX_TOP_K,
     IndexAlreadyExistsError,
@@ -21,6 +23,7 @@ from vectorstore.core import (
     IndexWriteConflictError,
     NameTakenError,
     get_store,
+    parse_expiry,
 )
 from vectorstore.embedding import ModelUnavailableError, describe_model
 from vectorstore.rerank import RERANKERS
@@ -117,6 +120,13 @@ class DocUpload(BaseModel):
     doc_id: str
     text: str
     metadata: dict[str, Any] | None = None
+    expires_at: float | str | None = Field(
+        None, description="Delete the document then: unix seconds, or an ISO 8601 time (UTC without a zone)"
+    )
+    ttl_seconds: float | None = Field(None, description="Delete the document this many seconds from now")
+
+    def expiry(self) -> float | None:
+        return parse_expiry(self.expires_at, self.ttl_seconds)
 
 
 class BulkDocUpload(BaseModel):
@@ -138,6 +148,14 @@ class SearchRequest(BaseModel):
         False, description="re-order the best matches (50; S3VAH_RERANK_CANDIDATES) with a cross-encoder: true, "
                            "or a reranker's name (GET /models)"
     )
+    min_score: float | None = Field(None, description="Leave out matches scoring below this (the final score)")
+    offset: int = Field(0, ge=0, lt=MAX_TOP_K, description="Skip this many of the best matches first (paging)")
+
+
+class FacetRequest(BaseModel):
+    fields: list[str] = Field(..., min_length=1, max_length=MAX_FACET_FIELDS)
+    filter: dict[str, Any] | None = Field(None, description="Count only the documents matching this filter")
+    limit: int = Field(10, ge=1, le=MAX_FACET_VALUES, description="Values per field, most common first")
 
 
 class BatchSearchRequest(BaseModel):
@@ -206,12 +224,14 @@ def _document_routes(router: APIRouter, index_dep):
 
     @router.post("/upload")
     def upload_doc(payload: DocUpload, index: str = from_route):
-        get_store().add_document(payload.doc_id, payload.text, payload.metadata, index=index)
+        get_store().add_document(payload.doc_id, payload.text, payload.metadata, index=index,
+                                 expires_at=payload.expiry())
         return {"status": "ok"}
 
     @router.post("/upload/bulk")
     def upload_bulk(payload: BulkDocUpload, index: str = from_route):
-        count = get_store().add_documents(((d.doc_id, d.text, d.metadata) for d in payload.docs), index=index)
+        docs = [(d.doc_id, d.text, d.metadata, d.expiry()) for d in payload.docs]  # all validated first
+        count = get_store().add_documents(docs, index=index)
         return {"status": "ok", "count": count}
 
     @router.get("/document/{doc_id}")
@@ -251,11 +271,15 @@ def _document_routes(router: APIRouter, index_dep):
     def search(req: SearchRequest, index: str = from_route):
         results = get_store().search_with_scores(
             req.query, req.top_k, index=index, filter=req.filter, passages=req.passages, exact=req.exact,
-            mode=req.mode, rerank=req.rerank,
+            mode=req.mode, rerank=req.rerank, min_score=req.min_score, offset=req.offset,
         )
         # `matches` (bare doc_ids) is kept as-is for existing clients;
         # `results` adds score and metadata per match.
         return {"matches": [r["doc_id"] for r in results], "results": results}
+
+    @router.post("/facets")
+    def facets(req: FacetRequest, index: str = from_route):
+        return get_store().facets(req.fields, index=index, filter=req.filter, limit=req.limit)
 
     @router.get("/status")
     def status(index: str = from_route):

@@ -220,6 +220,15 @@ def matches(flt: dict, metadata: dict) -> bool:
 # -- an inverted index for evaluating filters over many documents ----------------
 
 
+def _value_order(v):
+    """Booleans, then numbers, then strings, each in their own order."""
+    if isinstance(v, bool):
+        return (0, v, "")
+    if isinstance(v, str):
+        return (2, 0, v)
+    return (1, v, "")
+
+
 def _key(v):
     """Dict key for a scalar under `_eq`: booleans are tagged so True isn't 1.
     Numbers are their own keys: Python's 1 == 1.0, with equal hashes, which
@@ -361,6 +370,24 @@ class FilterIndex:
                     self.entries += _entry_count(metadata[field])
             self._fields[field] = fi
         return fi
+
+    def counts(self, field: str, allowed: set[int] | None = None, limit: int = 10) -> list[tuple[object, int]]:
+        """The `limit` most common values of `field` among the documents in
+        `allowed` (default: all), as [(value, documents with it)], most
+        documents first, then by value. A list counts once per element."""
+        fi = self._field(field)
+        out = []
+        for k, docs in fi.eq.items():
+            if allowed is None:
+                n = len(docs)
+            elif len(docs) <= len(allowed):
+                n = sum(1 for d in docs if d in allowed)
+            else:
+                n = sum(1 for d in allowed if d in docs)
+            if n:
+                out.append((k[1] if isinstance(k, tuple) else k, n))
+        out.sort(key=lambda vn: (-vn[1], _value_order(vn[0])))
+        return out[:limit]
 
     def select(self, flt: dict) -> set[int]:
         """The ids of the documents matching the (validated) filter `flt`."""
