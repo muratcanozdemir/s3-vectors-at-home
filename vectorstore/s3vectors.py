@@ -84,6 +84,13 @@ DISTANCE_METRICS = ("euclidean", "cosine")
 MAX_TEXT_SEARCH_KEYS = 10
 MAX_QUERY_TEXT_LENGTH = 1024
 TEXT_SEARCH_LANGUAGES = ("en", "fr", "es", "pt", "it", "de", "nl", "zh", "ja", "ko")
+# Index modes. ENHANCED applies filters before the vector search, CLASSIC
+# during it; here both search the same way (filters are always exact), but
+# full-text search and metadata configuration updates need ENHANCED, and
+# CLASSIC is only for buckets created before AWS's cutoff, as on AWS.
+INDEX_MODES = ("CLASSIC", "ENHANCED")
+DEFAULT_INDEX_MODE = "ENHANCED"
+CLASSIC_CUTOFF = 1790726400.0  # 2026-09-30T00:00:00Z
 
 
 class S3VectorsError(Exception):
@@ -478,8 +485,35 @@ class S3VectorsService:
                 "vectorBucketArn": self.bucket_arn(name),
                 "creationTime": entry["created"],
                 "encryptionConfiguration": entry.get("encryption", {"sseType": "AES256"}),
+                "defaultIndexMode": entry.get("defaultIndexMode", DEFAULT_INDEX_MODE),
             }
         }
+
+    @staticmethod
+    def _index_mode(req: dict, field: str, entry: dict) -> str:
+        mode = req.get(field)
+        if mode not in INDEX_MODES:
+            raise _invalid(f"{field} must be CLASSIC or ENHANCED")
+        if mode == "CLASSIC" and entry["created"] >= CLASSIC_CUTOFF:
+            raise _invalid("CLASSIC is only for vector buckets created before September 30, 2026")
+        return mode
+
+    def put_vector_bucket_default_index_mode(self, req: dict) -> dict:
+        """The mode new indexes in the bucket get. Existing indexes keep theirs."""
+        name = self._target_bucket(req)
+        for _ in range(core.INDEX_WRITE_ATTEMPTS):
+            got = self._read_bucket(name)
+            if got is None:
+                raise _not_found(f"vector bucket {name!r} not found")
+            entry, etag = got
+            mode = self._index_mode(req, "defaultIndexMode", entry)
+            try:
+                self._registry._put_conditional(
+                    self._registry_key(name), json.dumps({**entry, "defaultIndexMode": mode}).encode(), if_match=etag)
+            except core._WriteConflict:
+                continue
+            return {}
+        raise S3VectorsError("ServiceUnavailableException", "the vector bucket kept changing; retry", 503)
 
     def list_vector_buckets(self, req: dict) -> dict:
         limit = _int(req, "maxResults", 1, MAX_LIST_RESULTS, MAX_LIST_RESULTS)
@@ -565,7 +599,11 @@ class S3VectorsService:
             "encryption": self._encryption(req.get("encryptionConfiguration")),
             "tags": _tags(req.get("tags") or {}),
         }
-        self._require_bucket(bucket)
+        entry = self._require_bucket(bucket)
+        config["indexMode"] = entry.get("defaultIndexMode", DEFAULT_INDEX_MODE)
+        if text_search and config["indexMode"] != "ENHANCED":
+            raise _invalid("full-text search (textSearchConfigurations) needs an ENHANCED index; "
+                           "this bucket's new indexes are CLASSIC")
         store = self._store(bucket)
         try:
             store.create_index(index, dim, metric, config, search=self.search)
@@ -602,6 +640,7 @@ class S3VectorsService:
             "dimension": info["dim"],
             "distanceMetric": info["metric"],
             "encryptionConfiguration": info["config"].get("encryption", {"sseType": "AES256"}),
+            "indexMode": info["config"].get("indexMode", DEFAULT_INDEX_MODE),
         }
         mcfg = {}
         if info["config"].get("nonFilterableMetadataKeys"):
@@ -613,6 +652,68 @@ class S3VectorsService:
         if mcfg:
             out["metadataConfiguration"] = mcfg
         return {"index": out}
+
+    def update_index_mode(self, req: dict) -> dict:
+        bucket, index, store = self._index_store(req)
+        mode = self._index_mode(req, "indexMode", self._require_bucket(bucket))
+
+        def change(config):
+            if mode == "CLASSIC" and config.get("textSearchConfigurations"):
+                raise _invalid("this index has text search configurations, which need ENHANCED; delete them first")
+            return {**config, "indexMode": mode}
+
+        self._update_config(store, bucket, index, change)
+        return {}
+
+    def update_metadata_configuration(self, req: dict) -> dict:
+        """Add or delete text search configurations (one or the other). A
+        key added is searchable at once: its word index is built on its
+        first search."""
+        bucket, index, store = self._index_store(req)
+        add, delete = req.get("add"), req.get("delete")
+        if (add is None) == (delete is None):
+            raise _invalid("specify add or delete, not both")
+        if add is not None:
+            if not isinstance(add, dict) or not add.get("textSearchConfigurations"):
+                raise _invalid("add takes textSearchConfigurations")
+            added = validate_text_search_configurations(add["textSearchConfigurations"])
+        else:
+            keys = delete.get("textSearchConfigurations") if isinstance(delete, dict) else None
+            if not isinstance(keys, list) or not 1 <= len(keys) <= MAX_TEXT_SEARCH_KEYS or not all(
+                isinstance(k, dict) and isinstance(k.get("metadataKey"), str) for k in keys
+            ):
+                raise _invalid(f"delete takes textSearchConfigurations: 1 to {MAX_TEXT_SEARCH_KEYS} {{metadataKey}}")
+            removed = [k["metadataKey"] for k in keys]
+
+        def change(config):
+            if config.get("indexMode", DEFAULT_INDEX_MODE) != "ENHANCED":
+                raise _invalid("metadata configuration updates need an ENHANCED index (see UpdateIndexMode)")
+            current = list(config.get("textSearchConfigurations", []))
+            have = {c["metadataKey"] for c in current}
+            if add is not None:
+                taken = sorted(have & {c["metadataKey"] for c in added})
+                if taken:
+                    raise _conflict(f"metadata keys already have text search configurations: {taken}")
+                current += added
+                if len(current) > MAX_TEXT_SEARCH_KEYS:
+                    raise _invalid(f"an index can have at most {MAX_TEXT_SEARCH_KEYS} text search configurations")
+            else:
+                missing = sorted(set(removed) - have)
+                if missing:
+                    raise _not_found(f"no text search configuration for metadata keys {missing}")
+                current = [c for c in current if c["metadataKey"] not in removed]
+            return {**config, "textSearchConfigurations": current}
+
+        self._update_config(store, bucket, index, change)
+        return {"indexArn": self.index_arn(bucket, index)}
+
+    def _update_config(self, store, bucket, index, change) -> dict:
+        try:
+            return store.update_config(index, change)
+        except core.IndexNotFoundError:
+            raise _not_found(f"index {index!r} not found in {bucket!r}") from None
+        except core.IndexWriteConflictError as e:
+            raise S3VectorsError("ServiceUnavailableException", str(e), 503) from None
 
     # -- tags -------------------------------------------------------------------
 
@@ -766,8 +867,11 @@ class S3VectorsService:
         bucket, index, store = self._index_store(req)
         query = None if req.get("queryVector") is None else _vector(req["queryVector"], "queryVector")
         texts = None
+        config = self._index_info(store, bucket, index)["config"]
+        index_mode = config.get("indexMode", DEFAULT_INDEX_MODE)
         if req.get("queryTexts") is not None:
-            config = self._index_info(store, bucket, index)["config"]
+            if index_mode != "ENHANCED":
+                raise _invalid("full-text and hybrid searches need an ENHANCED index (see UpdateIndexMode)")
             searchable = {c["metadataKey"] for c in config.get("textSearchConfigurations", [])}
             texts = validate_query_texts(req["queryTexts"], searchable)
         if query is None and texts is None:
@@ -779,6 +883,8 @@ class S3VectorsService:
             raise _invalid("topK is required")
         if req.get("queryMode") not in (None, "CLASSIC", "ENHANCED"):
             raise _invalid("queryMode must be CLASSIC or ENHANCED")
+        if req.get("queryMode") == "CLASSIC" and index_mode == "ENHANCED":
+            raise _invalid("queryMode CLASSIC can't be used on an ENHANCED index")
         flt = req.get("filter")
         if flt is not None:
             flt = validate_query_filter(flt, self._non_filterable(store, bucket, index))

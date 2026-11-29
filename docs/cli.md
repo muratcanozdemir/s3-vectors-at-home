@@ -78,6 +78,8 @@ Embedding model: all-MiniLM-L6-v2
 - **`update-metadata --doc-id ID --metadata JSON [--merge]`** changes a document's metadata without embedding it again, and **`delete --filter JSON`** deletes every matching document; see [Text API](text-api.md#updating-metadata).
 - **`indexes create NAME --model MODEL`** picks the index's embedding model, and **`models`** lists them.
 - **`backup DIR`** (with `--base EARLIER_DIR` for an incremental backup, `--graphs` to include saved graphs) and **`restore DIR`** (with `--index NAME`, `--replace`, `--dry-run`) copy indexes to a local directory and back; see [Operations](operations.md#backups).
+- **`search --offset N`** skips the N best matches, for paging, and **`--min-score X`** leaves out matches scoring below X. **`facets --field KEY [--field KEY ...] [--filter JSON] [--limit N]`** counts the most common values of metadata fields; see [Facets](text-api.md#facets).
+- **`upload --ttl SECONDS`** or **`--expires-at TIME`** deletes the document then, and bulk files take `expires_at` or `ttl_seconds` per document; see [Expiring documents](text-api.md#expiring-documents).
 - **`search` without `--scores`** prints `Matches: [...]`. With `--passages` it prints each match's score, doc_id and `[start:end]` span, then the best-matching passage, indented.
 
 ## Aliases and reindexing
