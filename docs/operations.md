@@ -5,7 +5,7 @@
 - **One container per API process group.** The image runs `python -m api.serve`, which starts uvicorn with `WEB_CONCURRENCY` workers, on `HOST`:`PORT` (default `0.0.0.0:8000`). For more throughput, add workers or replicas; they all share one MinIO bucket safely (see [below](#many-processes-one-bucket)).
 - **Health:** `GET /status` answers once the model and the default index are loaded. The image's `HEALTHCHECK` uses it, and so should your orchestrator's readiness probe.
 - **Startup is fail-fast.** The server exits if MinIO is unreachable or doesn't enforce conditional writes. `compose.yaml` restarts it until MinIO is up.
-- **Image tags:** `ghcr.io/muratcanozdemir/s3-vectors-at-home:<version>` (e.g. `0.3.0`), `:<major.minor>` (e.g. `0.3`, which moves with patch releases), and `:latest`. The published image has the default embedding model built in, but not the multilingual model or the reranker: build your own with `S3VAH_EXTRA_MODELS` for those (see [Configuration](configuration.md#embedding-models)).
+- **Image tags:** `ghcr.io/muratcanozdemir/s3-vectors-at-home:<version>` (e.g. `0.4.0`), `:<major.minor>` (e.g. `0.4`, which moves with patch releases), and `:latest`. The published image has the default embedding model built in, but not the multilingual model or the reranker: build your own with `S3VAH_EXTRA_MODELS` for those (see [Configuration](configuration.md#embedding-models)).
 - **Security:** neither API authenticates, and the S3 Vectors API doesn't check request signatures. Keep the server on a trusted network, or put an authenticating proxy in front of it.
 
 ## Requirements
@@ -304,5 +304,7 @@ Each index is migrated the first time it's used:
 The old objects are left in place, and nothing reads them again, so delete them once you're sure you won't roll back. Don't run old and new versions against the same bucket at the same time: the old code doesn't see writes made by the new.
 
 **Long documents (chunking).** Segments from earlier versions read unchanged, and documents in them keep their single vector until they are written again. Once a document longer than 256 tokens has been written, though, its index has segments that versions without chunking can't read: they report the index as unreadable. To roll back, delete or re-upload those documents with `S3VAH_CHUNK_OVERLAP=off` and compact first.
+
+**Rolling back from 0.4 to 0.3.** 0.4 stores indexes exactly as 0.3 does, so 0.3 reads them. It can't use what 0.4 added: [backups in a bucket](#backups-in-a-bucket) (copy one to a directory first, with `mc mirror`, to restore it with 0.3), streamed uploads, and the new search options.
 
 **Rolling back from 0.3 to 0.2.** Versions before 0.3 don't know what 0.3 added: an index with a `precision` or a remote model, aliases, and expiries. Delete or reindex such indexes before rolling back, and delete aliases; documents with an expiry would no longer expire.

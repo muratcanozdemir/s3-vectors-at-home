@@ -28,14 +28,14 @@ curl -sf localhost:8000/status | jq -e '.status == "ok"'
 
 ### Using the published image
 
-Releases publish the image to GitHub Container Registry, tagged with the version (`0.3.0`), the minor version (`0.3`) and `latest`. To run it against your own MinIO:
+Releases publish the image to GitHub Container Registry, tagged with the version (`0.4.0`), the minor version (`0.4`) and `latest`. To run it against your own MinIO:
 
 <!-- docs-test: skip -->
 ```bash
 docker run -d -p 8000:8000 \
   -e MINIO_ENDPOINT=minio.example.internal:9000 \
   -e MINIO_ACCESS_KEY=... -e MINIO_SECRET_KEY=... \
-  ghcr.io/muratcanozdemir/s3-vectors-at-home:0.3
+  ghcr.io/muratcanozdemir/s3-vectors-at-home:0.4
 ```
 
 See [Configuration](configuration.md) for every setting.
