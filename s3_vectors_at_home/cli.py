@@ -196,9 +196,11 @@ def cmd_aliases_delete(args):
 
 
 def cmd_backup(args):
-    catalog = backup.backup(client_from_env(), BUCKET, args.dir)
+    catalog = backup.backup(client_from_env(), BUCKET, args.dir, base=args.base, graphs=args.graphs)
     total = sum(f["bytes"] for f in catalog["files"].values())
     print(f"Backed up {len(catalog['indexes'])} index(es), {total:,} bytes, to {args.dir}")
+    if args.base:
+        print(f"Downloaded {catalog['bytes_downloaded']:,} bytes; took {catalog['bytes_linked']:,} from {args.base}")
 
 
 def cmd_restore(args):
@@ -320,6 +322,10 @@ def main():
 
     bk = subp.add_parser("backup", help="Back up every index (text API and S3 Vectors) to a new local directory")
     bk.add_argument("dir", help="directory to create (or an empty one)")
+    bk.add_argument("--base", metavar="DIR",
+                    help="an earlier backup: take the segments it has from it (hard-linked), download only the rest")
+    bk.add_argument("--graphs", action="store_true",
+                    help="also copy approximate indexes' saved graphs, so restored indexes needn't build them")
     bk.set_defaults(func=cmd_backup)
     rs = subp.add_parser("restore", help="Restore indexes from a backup directory")
     rs.add_argument("dir", help="a directory made by 'backup'")

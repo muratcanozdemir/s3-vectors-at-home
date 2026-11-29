@@ -6,6 +6,13 @@ A backup is a directory holding each object it copied at its object key
 is an unfinished backup. The catalog lists every file with its size and
 MD5, so a restore can check the copy before it writes anything.
 
+Incremental backups. A segment's key names it for good (it's never
+rewritten), so a backup given an earlier one as its `base` takes every
+segment that one has from it, hard-linked, and downloads only the rest.
+Each backup is still complete on its own: delete any of them, the others
+are unaffected. Objects are streamed to disk, so memory stays small however
+big a segment is.
+
 Consistency without pausing writers. Segments are immutable, and the only
 object ever rewritten is an index's manifest. So each index is backed up by
 reading its manifest, copying every segment that manifest lists, then
@@ -25,9 +32,12 @@ incarnation), and compaction later deletes the old segments.
 import hashlib
 import json
 import os
+import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+from minio.error import S3Error
 
 from vectorstore import core
 from vectorstore.s3vectors import REGISTRY_PREFIX, ROOT
@@ -36,6 +46,7 @@ CATALOG = "backup.json"
 CATALOG_FORMAT = 1
 COPY_ATTEMPTS = 20
 IO_WORKERS = 8
+CHUNK_BYTES = 1 << 20  # streamed downloads: read and hash this much at a time
 
 
 class BackupError(RuntimeError):
@@ -71,6 +82,30 @@ class _Bucket:
             return self.store._get_with_etag(key)
         except core.ObjectNotFoundError:
             return None
+
+    def download(self, key: str, path: Path) -> dict | None:
+        """Stream object `key` into the file `path`: {"bytes", "md5"}, or
+        None if there's no such object. A CHUNK_BYTES buffer at a time."""
+        try:
+            resp = self.client.get_object(self.bucket, key)
+        except S3Error as e:
+            if e.code == "NoSuchKey":
+                return None
+            raise
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        h, size = hashlib.md5(), 0
+        try:
+            with open(tmp, "wb") as f:
+                while chunk := resp.read(CHUNK_BYTES):
+                    h.update(chunk)
+                    size += len(chunk)
+                    f.write(chunk)
+        finally:
+            resp.close()
+            resp.release_conn()
+        os.replace(tmp, path)
+        return {"bytes": size, "md5": h.hexdigest()}
 
     def etag(self, key: str) -> str | None:
         return self.store._etag(key)
@@ -120,12 +155,49 @@ def _legacy_objects(b: _Bucket) -> list[str]:
     return sorted(legacy)
 
 
-def backup(client, bucket: str, dest, log=print) -> dict:
+class _Reuse:
+    """Segments an earlier backup (`base`) has, to link instead of download."""
+
+    def __init__(self, base: Path | None):
+        self.base = base
+        self.files = _read_catalog(base)["files"] if base is not None else {}
+        self.linked = self.downloaded = 0  # bytes
+
+    def take(self, key: str, path: Path) -> dict | None:
+        """Put the base's copy of segment `key` at `path`: its catalog entry,
+        or None if the base hasn't got it (or the file has gone)."""
+        info = self.files.get(key)
+        if info is None or not key.endswith(".seg"):
+            return None
+        src = self.base / key
+        try:
+            if src.stat().st_size != info["bytes"]:
+                return None
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.link(src, path)  # same disk: no copy, no extra space
+            except OSError:
+                shutil.copyfile(src, path)  # another disk, or links not allowed
+        except FileNotFoundError:
+            return None
+        self.linked += info["bytes"]
+        return dict(info)
+
+
+def backup(client, bucket: str, dest, log=print, base=None, graphs: bool = False) -> dict:
     """Back up every index in `bucket` (text API and S3 Vectors) to the
-    directory `dest`, which must not exist or be empty. Returns the catalog."""
+    directory `dest`, which must not exist or be empty. Returns the catalog.
+
+    `base`, an earlier backup's directory, makes it incremental: segments
+    that one has are taken from it (see the module docstring). `graphs`
+    also copies approximate indexes' saved HNSW graphs, so a restored index
+    needn't build one; they're about the size of the index's vectors."""
     dest = Path(dest)
     if dest.exists() and any(dest.iterdir()):
         raise BackupError(f"{dest} isn't empty: back up into a new directory")
+    reuse = _Reuse(Path(base) if base is not None else None)
+    if reuse.base is not None and reuse.base.resolve() == dest.resolve():
+        raise BackupError("back up into a new directory, not the base backup's")
     dest.mkdir(parents=True, exist_ok=True)
     b = _Bucket(client, bucket)
     files: dict[str, dict] = {}
@@ -152,10 +224,14 @@ def backup(client, bucket: str, dest, log=print) -> dict:
     indexes = []
     with ThreadPoolExecutor(max_workers=IO_WORKERS) as pool:
         for mkey in _manifest_keys(b, vector_buckets):
-            entry = _backup_index(b, mkey, dest, files, pool)
-            if entry is not None:
-                indexes.append(entry)
-                log(f"{entry['name']}: {len(entry['segments'])} segment(s), {entry['bytes']:,} bytes")
+            entry = _backup_index(b, mkey, dest, files, pool, reuse)
+            if entry is None:
+                continue
+            if graphs:
+                _backup_graph(b, mkey, entry, dest, files, reuse)
+            indexes.append(entry)
+            log(f"{entry['name']}: {len(entry['segments'])} segment(s), {entry['bytes']:,} bytes"
+                + (", with its graph" if entry.get("graph") else ""))
 
     # The text API's aliases. A restore puts back those whose index it restores.
     aliases = {}
@@ -178,6 +254,10 @@ def backup(client, bucket: str, dest, log=print) -> dict:
         "vector_buckets": vector_buckets,
         "indexes": indexes,
         "aliases": aliases,
+        "base": str(reuse.base) if reuse.base is not None else None,
+        "graphs": graphs,
+        "bytes_downloaded": reuse.downloaded,
+        "bytes_linked": reuse.linked,
         "files": files,
         "skipped_legacy": legacy,
     }
@@ -185,7 +265,24 @@ def backup(client, bucket: str, dest, log=print) -> dict:
     return catalog
 
 
-def _backup_index(b: _Bucket, mkey: str, dest: Path, files: dict, pool) -> dict | None:
+def _backup_graph(b: _Bucket, mkey: str, entry: dict, dest: Path, files: dict, reuse: _Reuse) -> None:
+    """Copy the saved graph of the manifest's incarnation, if there is one.
+    (Always downloaded: a graph's key is rewritten as the graph is saved
+    again, so an earlier backup's copy may be out of date.)"""
+    manifest = core._decode_manifest((dest / mkey).read_bytes(), mkey)
+    if manifest.get("search", {}).get("mode") != "approximate":
+        return
+    prefix = mkey[: mkey.index(core.INDEX_PREFIX)]
+    name = mkey[len(prefix) + len(core.INDEX_PREFIX): -len(core.MANIFEST_SUFFIX)]
+    key = f"{prefix}{core.GRAPH_PREFIX}{name}/{manifest['incarnation']}.hnsw"
+    info = b.download(key, dest / key)
+    if info is not None:
+        files[key] = info
+        entry["graph"] = key
+        reuse.downloaded += info["bytes"]
+
+
+def _backup_index(b: _Bucket, mkey: str, dest: Path, files: dict, pool, reuse: "_Reuse") -> dict | None:
     """Copy one index as of one manifest version; None if it was deleted meanwhile."""
     copied: set[str] = set()
     for _ in range(COPY_ATTEMPTS):
@@ -197,11 +294,13 @@ def _backup_index(b: _Bucket, mkey: str, dest: Path, files: dict, pool) -> dict 
         needed = [e["key"] for e in manifest["segments"] if e["key"] not in copied]
 
         def copy(key: str) -> bool:
-            seg = b.get(key)
-            if seg is None:
-                return False
-            _write_file(dest / key, seg[0])
-            files[key] = {"bytes": len(seg[0]), "md5": _md5(seg[0])}
+            info = reuse.take(key, dest / key)
+            if info is None:
+                info = b.download(key, dest / key)
+                if info is None:
+                    return False
+                reuse.downloaded += info["bytes"]
+            files[key] = info
             return True
 
         results = list(pool.map(copy, needed))
@@ -252,7 +351,7 @@ def restore(client, bucket: str, src, only=None, replace: bool = False, dry_run:
         vector_buckets = sorted({e["name"].split("/")[0] for e in entries if "/" in e["name"]})
     else:
         vector_buckets = list(catalog.get("vector_buckets", []))  # empty ones too
-    keys = [k for e in entries for k in (*e["segments"], e["manifest"])]
+    keys = [k for e in entries for k in (*e["segments"], *([e["graph"]] if e.get("graph") else []), e["manifest"])]
     keys += [f"{REGISTRY_PREFIX}{vb}.json" for vb in vector_buckets]
     for key in keys:
         _verify(src, key, catalog["files"].get(key))
@@ -292,6 +391,8 @@ def restore(client, bucket: str, src, only=None, replace: bool = False, dry_run:
                     raise BackupError(f"{key} exists in the bucket with different content")
 
             list(pool.map(upload, e["segments"]))
+            if e.get("graph"):  # before the manifest, so the first worker to load the index finds it
+                b.put_new(e["graph"], data(e["graph"]))
             mkey, etag = e["manifest"], existing[e["manifest"]]
             blob = data(mkey)
             ok = b.put_new(mkey, blob) if etag is None else b.put_replacing(mkey, blob, etag)

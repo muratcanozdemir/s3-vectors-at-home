@@ -1,5 +1,6 @@
 """Backups to a directory and restores (vectorstore.backup), on the fake object store."""
 
+import hashlib
 import json
 
 import numpy as np
@@ -82,18 +83,24 @@ def test_a_segment_merged_away_mid_backup_is_followed_to_the_new_manifest(tmp_pa
         store.add_document(f"d{i}", f"doc {i}")
     assert store.index_stats()["segments"] == 6
     want = sorted(d["doc_id"] for d in store.list_documents())
-    real_get = bk._Bucket.get
+    real_get, real_download = bk._Bucket.get, bk._Bucket.download
     fetched, compacted = [], []
 
-    def get(self, key):
-        if key.endswith(".seg") and not compacted:
-            compacted.append(key)
-            store.compact()  # merges every segment and deletes the originals
+    def get(self, key):  # manifests
         got = real_get(self, key)
         fetched.append((key, got is not None))
         return got
 
+    def download(self, key, path):  # segments
+        if not compacted:
+            compacted.append(key)
+            store.compact()  # merges every segment and deletes the originals
+        got = real_download(self, key, path)
+        fetched.append((key, got is not None))
+        return got
+
     monkeypatch.setattr(bk._Bucket, "get", get)
+    monkeypatch.setattr(bk._Bucket, "download", download)
     catalog = bk.backup(source, BUCKET, tmp_path / "b", **QUIET)
     assert (compacted[0], False) in fetched  # the first segment really was gone when fetched...
     manifest_reads = [k for k, _ in fetched if k.endswith(core.MANIFEST_SUFFIX)]
@@ -110,19 +117,20 @@ def test_writes_during_a_backup_dont_tear_an_index(tmp_path, monkeypatch):
     source = FakeMinioClient()
     store = _text_store(source)
     store.add_documents([(f"d{i}", f"doc {i}") for i in range(5)])
-    real_get = bk._Bucket.get
+    real_download = bk._Bucket.download
     written = []
 
-    def get(self, key):
-        got = real_get(self, key)
+    def download(self, key, path):
+        got = real_download(self, key, path)
         if key.endswith(".seg") and not written:
             written.append(1)
             store.add_documents([("late-1", "late"), ("late-2", "late")])
             store.delete_document("d0")
         return got
 
-    monkeypatch.setattr(bk._Bucket, "get", get)
+    monkeypatch.setattr(bk._Bucket, "download", download)
     bk.backup(source, BUCKET, tmp_path / "b", **QUIET)
+    assert written  # the writes really happened mid-backup
     target = FakeMinioClient()
     bk.restore(target, BUCKET, tmp_path / "b", **QUIET)
     assert sorted(d["doc_id"] for d in _text_store(target).list_documents()) == [f"d{i}" for i in range(5)]
@@ -255,3 +263,118 @@ def test_a_restored_s3vectors_index_answers_queries(tmp_path):
     got = svc.query_vectors({"vectorBucketName": "media", "indexName": "movies", "topK": 1,
                              "queryVector": {"float32": list(np.array([0.2, 0.8, 0.0]))}, "returnMetadata": True})
     assert got["vectors"][0]["key"] == "alien" and got["vectors"][0]["metadata"] == {"year": 1979}
+
+
+# -- incremental backups, streaming, saved graphs ---------------------------------------------
+
+
+def _segment_gets(client):
+    return sum(n for k, n in client.get_counts.items() if k.endswith(".seg"))
+
+
+def test_an_incremental_backup_downloads_only_new_segments_and_stands_alone(tmp_path):
+    client = FakeMinioClient()
+    store, _ = _fill(client)
+    first = bk.backup(client, BUCKET, tmp_path / "first", **QUIET)
+    store.add_document("later", "added after the first backup", index="papers")
+    before = _segment_gets(client)
+    second = bk.backup(client, BUCKET, tmp_path / "second", base=tmp_path / "first", **QUIET)
+    new_segments = set(second["files"]) - set(first["files"])
+    assert {k for k in new_segments if k.endswith(".seg")}
+    assert _segment_gets(client) - before == sum(1 for k in new_segments if k.endswith(".seg"))  # only those
+    assert second["bytes_linked"] > 0 and second["bytes_downloaded"] == sum(
+        second["files"][k]["bytes"] for k in new_segments if k.endswith(".seg"))
+    shared = next(k for k in second["files"] if k.endswith(".seg") and k in first["files"])
+    assert (tmp_path / "first" / shared).stat().st_ino == (tmp_path / "second" / shared).stat().st_ino  # linked
+    # The second backup is complete without the first.
+    import shutil
+
+    shutil.rmtree(tmp_path / "first")
+    fresh = FakeMinioClient()
+    bk.restore(fresh, BUCKET, tmp_path / "second", **QUIET)
+    assert _snapshot(fresh) == _snapshot(client)
+
+
+def test_a_base_on_another_disk_is_copied_and_a_missing_file_downloaded(tmp_path, monkeypatch):
+    client = FakeMinioClient()
+    _fill(client)
+    first = bk.backup(client, BUCKET, tmp_path / "first", **QUIET)
+    gone = next(k for k in first["files"] if k.endswith(".seg"))
+    (tmp_path / "first" / gone).unlink()
+
+    def no_links(*_):
+        raise OSError(18, "Invalid cross-device link")
+
+    monkeypatch.setattr(bk.os, "link", no_links)
+    second = bk.backup(client, BUCKET, tmp_path / "second", base=tmp_path / "first", **QUIET)
+    assert second["bytes_downloaded"] == first["files"][gone]["bytes"]  # just the one that went missing
+    kept = next(k for k in first["files"] if k.endswith(".seg") and k != gone)
+    assert (tmp_path / "second" / kept).stat().st_ino != (tmp_path / "first" / kept).stat().st_ino  # copied
+    fresh = FakeMinioClient()
+    bk.restore(fresh, BUCKET, tmp_path / "second", **QUIET)
+    assert _snapshot(fresh) == _snapshot(client)
+
+
+def test_a_bad_base_is_refused_before_anything_is_written(tmp_path):
+    client = FakeMinioClient()
+    _fill(client)
+    with pytest.raises(bk.BackupError, match="not a backup"):
+        bk.backup(client, BUCKET, tmp_path / "new", base=tmp_path, **QUIET)
+    bk.backup(client, BUCKET, tmp_path / "one", **QUIET)
+    with pytest.raises(bk.BackupError, match="isn't empty"):
+        bk.backup(client, BUCKET, tmp_path / "one", base=tmp_path / "one", **QUIET)
+
+
+def test_segments_are_streamed_not_read_whole(tmp_path, monkeypatch):
+    client = FakeMinioClient()
+    _fill(client)
+    reads = []
+    real = bk._Bucket.get
+
+    def get(self, key):
+        reads.append(key)
+        return real(self, key)
+
+    monkeypatch.setattr(bk._Bucket, "get", get)
+    monkeypatch.setattr(bk, "CHUNK_BYTES", 7)
+    catalog = bk.backup(client, BUCKET, tmp_path / "b", **QUIET)
+    assert not [k for k in reads if k.endswith(".seg")]
+    for key, info in catalog["files"].items():
+        assert info["md5"] == hashlib.md5((tmp_path / "b" / key).read_bytes()).hexdigest()
+
+
+def test_saved_graphs_can_be_backed_up_so_restored_indexes_dont_build(tmp_path, monkeypatch):
+    from vectorstore import vectors
+
+    monkeypatch.setattr(vectors, "MIN_GRAPH_VECTORS", 20)
+    client = FakeMinioClient()
+    store = _text_store(client)
+    store.create_index("big", search={"mode": "approximate"})
+    store.add_documents([(f"d{i}", f"approximate doc {i}", {}) for i in range(60)], index="big")
+    without = bk.backup(client, BUCKET, tmp_path / "plain", **QUIET)
+    catalog = bk.backup(client, BUCKET, tmp_path / "with", graphs=True, **QUIET)
+    [entry] = [e for e in catalog["indexes"] if e["name"] == "big"]
+    assert entry["graph"].startswith(core.GRAPH_PREFIX) and entry["graph"] in catalog["files"]
+    assert not any(k.startswith(core.GRAPH_PREFIX) for k in without["files"])
+    fresh = FakeMinioClient()
+    bk.restore(fresh, BUCKET, tmp_path / "with", only=["big"], **QUIET)
+    restored = _text_store(fresh)
+    assert restored.search("approximate doc 7", index="big", top_k=1) == ["d7"]
+    with restored._lock:
+        assert restored._ensure("big").state.vectors.graph_builds == 0  # started from the restored graph
+
+
+def test_the_cli_takes_a_base_and_graphs(tmp_path, monkeypatch, capsys):
+    from s3_vectors_at_home import cli
+
+    client = FakeMinioClient()
+    _fill(client)
+    monkeypatch.setattr(cli, "client_from_env", lambda: client)
+    monkeypatch.setattr("sys.argv", ["s3-vectors-cli", "backup", str(tmp_path / "a")])
+    cli.main()
+    monkeypatch.setattr("sys.argv", ["s3-vectors-cli", "backup", str(tmp_path / "b"), "--base", str(tmp_path / "a"),
+                                     "--graphs"])
+    cli.main()
+    out = capsys.readouterr().out
+    assert "Downloaded 0 bytes; took" in out
+    assert json.loads((tmp_path / "b" / "backup.json").read_text())["graphs"] is True

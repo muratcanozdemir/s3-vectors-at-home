@@ -28,11 +28,15 @@ def _etag(data: bytes) -> str:
 class FakeResponse:
     def __init__(self, data: bytes):
         self._data = data
+        self._at = 0
         self.closed = False
         self.headers = {"ETag": f'"{_etag(data)}"'}
 
-    def read(self):
-        return self._data
+    def read(self, amt=None):
+        """All of what's left, or at most `amt` bytes of it (b"" at the end), like urllib3's."""
+        end = len(self._data) if amt is None else min(len(self._data), self._at + amt)
+        chunk, self._at = self._data[self._at:end], end
+        return chunk
 
     def close(self):
         self.closed = True

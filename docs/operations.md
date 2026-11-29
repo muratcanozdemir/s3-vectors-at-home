@@ -162,12 +162,32 @@ curl -sf localhost:8000/indexes/backup-demo/document/note | jq -e '.text == "rem
 curl -sf -X DELETE localhost:8000/indexes/backup-demo
 ```
 
+- **Incremental:** `backup DIR --base EARLIER` takes every segment the earlier backup has from it, and downloads only the segments written since, plus the small manifests. Segments are never rewritten, so a segment an earlier backup holds is still exactly right. On the same disk the files are hard-linked: a nightly backup of a big index that changes little costs little bandwidth, time or disk. Each backup is still complete on its own: delete any of them, and the others stay restorable.
+
+```bash
+base=$(mktemp -d)
+curl -sf -X POST localhost:8000/indexes -H 'content-type: application/json' -d '{"name": "nightly"}'
+curl -sf -X POST localhost:8000/indexes/nightly/upload -H 'content-type: application/json' \
+  -d '{"doc_id": "a", "text": "first night"}'
+s3-vectors-cli backup "$base/mon"
+curl -sf -X POST localhost:8000/indexes/nightly/upload -H 'content-type: application/json' \
+  -d '{"doc_id": "b", "text": "second night"}'
+s3-vectors-cli backup "$base/tue" --base "$base/mon" | grep -q "took"
+rm -rf "$base/mon"                                             # tue stands alone
+curl -sf -X DELETE localhost:8000/indexes/nightly
+s3-vectors-cli restore "$base/tue" --index nightly
+curl -sf localhost:8000/indexes/nightly/status | jq -e '.document_count == 2'
+curl -sf -X DELETE localhost:8000/indexes/nightly
+```
+
 - **Consistent while writes go on:** an index is copied as of one moment. The backup reads its manifest, copies the segments it lists, and saves that same manifest, so concurrent writes are either all in the copy or not in it at all. If compaction removes a segment mid-copy, the backup follows the newer manifest.
 - **The directory** holds one file per object, at its object key, plus `backup.json`, which lists every file with its size and MD5. It's written last, so a directory without it is an unfinished backup. Copy the directory anywhere: it's plain files.
 - **Restores check first:** every file is verified against `backup.json` before anything is written. Segments go up before their manifest, so a running server never sees a half-restored index.
 - **Restores never overwrite** an existing index unless you pass `--replace`. Running servers then reload the replaced index on their next request, and compaction deletes its old segments later. A fresh server creates an empty `default` index on startup, so restoring `default` into it needs `--replace`.
 - **Choosing indexes:** `--index NAME` (repeatable) restores some of them: text API indexes by name, S3 Vectors ones as `BUCKET/INDEX`. `--dry-run` checks the backup and reports what would be restored.
-- **Not included:** indexes still in a layout older than manifests, because nothing has used them since an upgrade. The backup lists any it finds; any request to such an index migrates it, and then it can be backed up. Approximate indexes' saved graphs aren't backed up: after a restore, the first worker to load the index builds one and saves it.
+- **Saved graphs:** `--graphs` also copies approximate indexes' [saved graphs](#approximate-search), and a restore puts them back, so restored indexes are searched approximately as soon as they load instead of after a rebuild. They're about the size of the index's vectors (less with [compressed vectors](#compressed-vectors)), and always downloaded in full, since a graph's object is rewritten each time it's saved again. Without `--graphs`, the first worker to load a restored index builds one and saves it.
+- **Memory:** objects are streamed to disk 1 MB at a time, so a backup needs little memory however big the segments are.
+- **Not included:** indexes still in a layout older than manifests, because nothing has used them since an upgrade. The backup lists any it finds; any request to such an index migrates it, and then it can be backed up.
 - **In Docker,** back up to a mounted directory, for example `docker compose run --rm --user "$(id -u):$(id -g)" -v "$PWD/backups:/backups" api s3-vectors-cli backup /backups/today`. A path inside the container disappears with it, and `--user` lets the container's process write to your directory (it runs as UID 10001 otherwise).
 - **Aliases** are backed up too. A restore puts back the aliases of the indexes it restores, keeping any alias the bucket already has under that name unless `--replace` is given.
 - **Compact first** (optional) for a smaller copy without overwritten or deleted documents.
