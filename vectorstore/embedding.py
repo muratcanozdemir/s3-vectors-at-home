@@ -78,11 +78,61 @@ class ModelUnavailableError(RuntimeError):
     downloaded (HF_HUB_OFFLINE=1, as in the Docker image, or no network)."""
 
 
-def model_spec(name: str) -> ModelSpec:
-    spec = MODELS.get(name)
+def model_spec(name: str, models: dict | None = None):
+    """The ModelSpec (or, for a configured remote model, RemoteModelSpec) of
+    model `name` in `models` (default: the built-in MODELS)."""
+    models = MODELS if models is None else models
+    spec = models.get(name)
     if spec is None:
-        raise ValueError(f"unknown embedding model {name!r}; available: {', '.join(MODELS)}")
+        raise ValueError(f"unknown embedding model {name!r}; available: {', '.join(models)}")
     return spec
+
+
+def available_models(remote: str | None = None) -> dict:
+    """{name: spec} of the built-in models plus the remote ones configured in
+    `remote` (default: S3VAH_REMOTE_MODELS; see vectorstore.remote_embedding).
+    Raises ValueError for a bad configuration, or a remote name that's taken."""
+    from vectorstore.remote_embedding import parse_remote_models
+
+    models = dict(MODELS)
+    for spec in parse_remote_models(os.environ.get("S3VAH_REMOTE_MODELS") if remote is None else remote):
+        if spec.name in models:
+            raise ValueError(f"S3VAH_REMOTE_MODELS: {spec.name!r} is the name of a built-in model; pick another")
+        models[spec.name] = spec
+    return models
+
+
+def default_model_from_env(models: dict) -> str:
+    """The model new text indexes use: S3VAH_DEFAULT_MODEL, else all-MiniLM-L6-v2."""
+    name = os.environ.get("S3VAH_DEFAULT_MODEL", "").strip() or DEFAULT_MODEL
+    if name not in models:
+        raise ValueError(f"S3VAH_DEFAULT_MODEL: unknown embedding model {name!r}; available: {', '.join(models)}")
+    return name
+
+
+def describe_model(spec) -> dict:
+    """A model as GET /models lists it. A remote model's URL isn't shown."""
+    from vectorstore.remote_embedding import RemoteModelSpec
+
+    out = {"name": spec.name, "model_id": spec.model_id, "max_tokens": spec.max_seq_length,
+           "languages": spec.languages}
+    if isinstance(spec, RemoteModelSpec):
+        out["provider"] = "remote"
+        if spec.dimensions is not None:
+            out["dimensions"] = spec.dimensions
+    else:
+        out["provider"] = "built-in"
+        out["revision"] = spec.revision
+    return out
+
+
+def load_embedder(spec):
+    """An embedder for `spec`: a built-in model on ONNX Runtime, or a remote one."""
+    from vectorstore.remote_embedding import RemoteEmbedder, RemoteModelSpec
+
+    if isinstance(spec, RemoteModelSpec):
+        return RemoteEmbedder(spec)
+    return OnnxEmbedder.from_hub(spec.name)
 DEFAULT_BATCH_SIZE = 32
 # Tokens consecutive chunks of a long text share (see `chunk_spans`).
 DEFAULT_CHUNK_OVERLAP = 32

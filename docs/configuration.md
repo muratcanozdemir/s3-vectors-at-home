@@ -42,6 +42,47 @@ The default model is `sentence-transformers/all-MiniLM-L6-v2`, and an index can 
 | `HF_HOME` | cache directory (default `~/.cache/huggingface`) |
 | `HF_HUB_OFFLINE=1` | never download; use the cache. The Docker image sets this, and has the default model built in. Build it with `--build-arg S3VAH_EXTRA_MODELS="NAME ..."` to build in others. |
 
+### Remote models
+
+An index can also embed with a model served elsewhere, through the OpenAI embeddings API (`POST /v1/embeddings`). [Ollama](https://ollama.com), vLLM, LM Studio, LocalAI, Hugging Face Text Embeddings Inference, Docker Model Runner and OpenAI itself all speak it. That gives you bigger models and GPUs without making the image bigger.
+
+| Variable | Default | |
+|---|---|---|
+| `S3VAH_REMOTE_MODELS` | none | a JSON list of remote models, or the path to a file holding one |
+| `S3VAH_DEFAULT_MODEL` | `all-MiniLM-L6-v2` | the model new indexes use when created without one, including the `default` index if it doesn't exist yet. With a remote model here, the server doesn't load the built-in one at all. |
+
+<!-- docs-test: skip -->
+```bash
+export OPENAI_API_KEY=sk-...
+export S3VAH_REMOTE_MODELS='[
+  {"name": "nomic", "url": "http://ollama:11434/v1", "model": "nomic-embed-text", "max_tokens": 2048,
+   "query_prefix": "search_query: ", "document_prefix": "search_document: "},
+  {"name": "openai-small", "url": "https://api.openai.com/v1", "model": "text-embedding-3-small",
+   "api_key_env": "OPENAI_API_KEY", "dimensions": 512, "max_tokens": 8191}
+]'
+export S3VAH_DEFAULT_MODEL=nomic
+```
+
+Each model takes:
+
+| Field | | |
+|---|---|---|
+| `name` | required | what indexes are created with: `{"name": "papers", "model": "nomic"}`. It can't be a built-in model's name. |
+| `url` | required | the API's base URL, up to and including `/v1` |
+| `model` | required | the model the endpoint is asked for |
+| `api_key_env` | | the environment variable holding a bearer token. Keys can't go in the list itself. |
+| `dimensions` | the model's | sent as `dimensions`, for models that can return shorter vectors, like OpenAI's `text-embedding-3` models |
+| `max_tokens` | `512` | the model's input window. Longer texts are split into chunks of about 0.6 words per token, since the model's own tokenizer isn't at hand. |
+| `query_prefix`, `document_prefix` | none | text put before queries and before documents. Some models need one, like nomic-embed-text and the E5 models. |
+| `batch_size` | `64` | texts per request |
+| `timeout_s` | `30` | seconds per request |
+| `languages` | | shown in `GET /models` |
+
+- **Retries:** a request that fails to connect, times out, or gets a 429 or 5xx is tried 4 times in all, backing off, and following `Retry-After`. After that, or on another error, the request is a 503 that names the model and the endpoint's error. `s3vah_embedding_requests_total` counts requests by model and result.
+- **Changing a model's settings:** an index records its remote model's `model`, `dimensions` and prefixes when it's created. If they change later under the same name, the index refuses to embed with 503, since new vectors wouldn't be comparable with the stored ones. Changing `url`, the key, `batch_size` or `timeout_s` is fine: move the model to another server whenever you like.
+- **Removing a model** from the list makes its indexes answer 503 until it's back. Their data is kept.
+- **Checking it:** creating an index embeds a probe text, so a wrong URL, model or key fails then, with the endpoint's error message.
+
 ## Docker Compose
 
 `compose.yaml` and `minio/docker-compose.yaml` read these from your shell or from an `.env` file next to `compose.yaml`. MinIO and the API get the same credentials:

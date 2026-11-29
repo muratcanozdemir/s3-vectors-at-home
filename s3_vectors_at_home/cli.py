@@ -17,7 +17,11 @@ from vectorstore.core import (
     client_from_env,
     get_store,
 )
-from vectorstore.embedding import DEFAULT_MODEL, MODELS, ModelUnavailableError
+from vectorstore.embedding import (
+    ModelUnavailableError,
+    available_models,
+    default_model_from_env,
+)
 
 
 def _json_arg(value: str, what: str):
@@ -100,9 +104,12 @@ def cmd_update_metadata(args):
 
 
 def cmd_models(_args):
-    for m in MODELS.values():
-        default = " (default)" if m.name == DEFAULT_MODEL else ""
-        print(f"{m.name}{default} - {m.languages}, up to {m.max_seq_length} tokens a chunk")
+    models = available_models()  # no store needed: nothing to connect to or load
+    default_model = default_model_from_env(models)
+    for m in models.values():
+        default = " (default)" if m.name == default_model else ""
+        where = f"remote: {m.model_id}" if getattr(m, "url", None) else m.languages
+        print(f"{m.name}{default} - {where}, up to {m.max_seq_length} tokens a chunk")
 
 
 def cmd_status(args):
@@ -223,7 +230,7 @@ def main():
     ixs.add_parser("list", help="List indexes").set_defaults(func=cmd_indexes_list)
     c = ixs.add_parser("create", help="Create an index")
     c.add_argument("name")
-    c.add_argument("--model", help=f"embedding model (see 'models'; default {DEFAULT_MODEL})")
+    c.add_argument("--model", help="embedding model (see 'models'; default: S3VAH_DEFAULT_MODEL, else all-MiniLM-L6-v2)")
     c.add_argument("--approximate", action="store_true", help="Search with an HNSW graph: much faster on large indexes, not always exact")
     c.add_argument("--m", type=int, help="HNSW links per vector (4-128, default 32)")
     c.add_argument("--ef-construction", type=int, help="HNSW build-time candidate list (8-1024, default 64)")
