@@ -24,6 +24,7 @@ Everything is set with environment variables. The same variables apply to the se
 | `S3VAH_EMBED_THREADS` | ONNX Runtime's default (all cores) | threads per worker for embedding. Set it to about cores ÷ workers. |
 | `S3VAH_CACHE_MB` | no limit | memory for loaded indexes, per worker process, in MiB. Past it, the least recently used indexes are dropped and reloaded when next used. See [Operations](operations.md#memory). |
 | `S3VAH_CHUNK_OVERLAP` | `32` | tokens shared by consecutive chunks of a long text in the text API; `off` embeds only the first 256 tokens, as earlier versions did. See [Long documents](text-api.md#long-documents). |
+| `S3VAH_QUERY_CACHE` | `1024` | how many search queries' embeddings each worker keeps, so a query searched again (a retry, the next page with `offset`, a refreshing dashboard) isn't embedded again: about 1.5 KB each at 384 dimensions. The least recently used make room. `0` or `off` keeps none. |
 | `S3VAH_RERANK_CANDIDATES` | `50` | how many of a search's best matches a [re-ranked search](text-api.md#re-ranking) re-orders (1–1,000). More looks deeper and takes longer: about 4 ms each. |
 | `S3VAH_S3VECTORS_API` | `true` | `false` removes the [S3 Vectors API](s3-vectors.md) routes |
 | `S3VAH_S3VECTORS_SEARCH` | `exact` | how new S3 Vectors indexes are searched: `exact` or `approximate`. Existing indexes keep the mode they were created with. See [Operations](operations.md#approximate-search). |

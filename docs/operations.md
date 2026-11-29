@@ -244,6 +244,7 @@ scrape_configs:
 | `s3vah_http_requests_total`, `s3vah_http_request_duration_seconds` | `method`, `route`, `status` | Traffic, errors and latency per route. `route` is the template, such as `/indexes/{index}/search`. Unmatched paths share one value, `<unmatched>`. |
 | `s3vah_http_requests_in_progress` | | Requests being answered now. |
 | `s3vah_embedding_seconds`, `s3vah_embedded_texts_total` | `model` | Embedding time per batch, and texts embedded. This is usually most of a search's or upload's time. |
+| `s3vah_query_cache_total` | `result` (`hit`, `miss`) | Search queries looked up in the [query embedding cache](configuration.md#server). Each hit is a query not embedded again: a remote model's round trip saved, or about 3 ms of the built-in one on a laptop CPU. |
 | `s3vah_searches_total`, `s3vah_search_seconds` | `search` (`exact`, `approximate`, `text`, `hybrid`) | Search time, not counting embedding the query. A hybrid search's vector part isn't counted again as exact or approximate. |
 | `s3vah_index_commits_total` | `result` (`committed`, `noop`, `gave_up`, `error`) | Writes. `gave_up` is a write that lost to concurrent writers for 30 s: a 503. |
 | `s3vah_index_commit_seconds` | | Time per write, including retries. |
