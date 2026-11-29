@@ -80,6 +80,26 @@ Embedding model: all-MiniLM-L6-v2
 - **`backup DIR`** and **`restore DIR`** (with `--index NAME`, `--replace`, `--dry-run`) copy indexes to a local directory and back; see [Operations](operations.md#backups).
 - **`search` without `--scores`** prints `Matches: [...]`. With `--passages` it prints each match's score, doc_id and `[start:end]` span, then the best-matching passage, indented.
 
+## Aliases and reindexing
+
+`reindex SOURCE TARGET` copies an index into a new one, embedding every document again, and shows its progress. It takes `--model`, `--approximate` or `--exact` (with `--m`, `--ef-construction`, `--ef-search`), `--precision`, and `--alias NAME` to move an alias to the new index once it has caught up. `aliases set ALIAS INDEX`, `aliases list` and `aliases delete ALIAS` manage aliases. See [Aliases and reindexing](text-api.md#aliases-and-reindexing).
+
+```bash
+s3-vectors-cli aliases set notes cli-demo
+s3-vectors-cli reindex notes cli-demo-v2 --precision float16 --alias notes
+s3-vectors-cli aliases list
+s3-vectors-cli aliases delete notes
+s3-vectors-cli indexes delete cli-demo-v2
+```
+
+```
+Alias notes -> cli-demo
+Reindexed cli-demo into cli-demo-v2: 2 documents in 0.1 s (2 pass(es)); alias notes now points to it
+notes -> cli-demo-v2
+Deleted alias notes
+Deleted index cli-demo-v2
+```
+
 ## Exit codes
 
 | Code | Meaning |

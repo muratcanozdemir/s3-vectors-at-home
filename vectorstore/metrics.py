@@ -67,6 +67,10 @@ embedding_requests = Counter(
     "Requests to remote embedding endpoints, by model and result (ok, retried, failed).",
     ["model", "result"],
 )
+rerank_duration = Histogram(
+    "s3vah_rerank_seconds", "Time to re-rank one search's candidates with a cross-encoder.",
+    ["model"], buckets=_BUCKETS,
+)
 search_duration = Histogram(
     "s3vah_search_seconds", "Time to search an index for one query, not counting embedding it.",
     ["search"], buckets=_BUCKETS,

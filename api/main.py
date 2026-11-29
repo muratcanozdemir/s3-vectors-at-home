@@ -19,9 +19,11 @@ from vectorstore.core import (
     IndexCorruptError,
     IndexNotFoundError,
     IndexWriteConflictError,
+    NameTakenError,
     get_store,
 )
 from vectorstore.embedding import ModelUnavailableError, describe_model
+from vectorstore.rerank import RERANKERS
 
 # Before anything logs: one format for the app's lines and uvicorn's.
 logs.configure()
@@ -93,6 +95,11 @@ def index_exists(_request: Request, exc: IndexAlreadyExistsError):
     return JSONResponse(status_code=409, content={"detail": f"Index {exc.args[0]!r} already exists"})
 
 
+@app.exception_handler(NameTakenError)
+def name_taken(_request: Request, exc: NameTakenError):
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
 @app.exception_handler(ModelUnavailableError)
 def model_unavailable(_request: Request, exc: ModelUnavailableError):
     # The server's setup, not the request: the model's files aren't there.
@@ -127,6 +134,10 @@ class SearchRequest(BaseModel):
     mode: Literal["vector", "keyword", "hybrid"] = Field(
         "vector", description="vector: by meaning (embeddings); keyword: by words (BM25); hybrid: both, fused (RRF)"
     )
+    rerank: bool | str = Field(
+        False, description="re-order the best matches (50; S3VAH_RERANK_CANDIDATES) with a cross-encoder: true, "
+                           "or a reranker's name (GET /models)"
+    )
 
 
 class BatchSearchRequest(BaseModel):
@@ -157,6 +168,21 @@ class IndexCreate(BaseModel):
         "float32", description="how vectors are held in memory: float32 (exact), float16 (half the memory, "
                                "next to no recall lost) or int8 (a quarter, a few points of recall)"
     )
+
+
+class AliasSet(BaseModel):
+    index: str = Field(..., description="The index the alias points to")
+
+
+class Reindex(BaseModel):
+    target: str = Field(..., description="The new index to create and copy into")
+    model: str | None = Field(None, description="Its embedding model (default: the source's)")
+    search: Literal["exact", "approximate"] | None = Field(None, description="Its search (default: the source's)")
+    m: int | None = None
+    ef_construction: int | None = None
+    ef_search: int | None = None
+    precision: Literal["float32", "float16", "int8"] | None = Field(None, description="default: the source's")
+    alias: str | None = Field(None, description="Point this alias at the new index once it's caught up")
 
 
 # -- documents: the same routes at "/" (default index) and "/indexes/{index}"
@@ -225,7 +251,7 @@ def _document_routes(router: APIRouter, index_dep):
     def search(req: SearchRequest, index: str = from_route):
         results = get_store().search_with_scores(
             req.query, req.top_k, index=index, filter=req.filter, passages=req.passages, exact=req.exact,
-            mode=req.mode,
+            mode=req.mode, rerank=req.rerank,
         )
         # `matches` (bare doc_ids) is kept as-is for existing clients;
         # `results` adds score and metadata per match.
@@ -275,7 +301,44 @@ _document_routes(_named_routes, _path_index)
 
 @app.get("/indexes")
 def list_indexes():
-    return {"indexes": get_store().list_indexes()}
+    store = get_store()
+    return {"indexes": store.list_indexes(), "aliases": store.list_aliases()}
+
+
+@app.post("/indexes/{index}/reindex")
+def reindex(index: str, payload: Reindex):
+    """Copy an index into a new one, embedding every document again. Runs in
+    the request: for a big index, the CLI's `reindex` shows progress."""
+    store = get_store()
+    search = None
+    tuning = {"m": payload.m, "ef_construction": payload.ef_construction, "ef_search": payload.ef_search}
+    if payload.search is not None or payload.precision is not None or any(v is not None for v in tuning.values()):
+        current = store.index_info(store.resolve(index))["search"]
+        mode = payload.search or current["mode"]
+        search = {"mode": mode, "precision": payload.precision or current.get("precision", "float32")}
+        if mode == "approximate":
+            search.update({k: v if v is not None else current.get(k) for k, v in tuning.items()})
+        elif any(v is not None for v in tuning.values()):
+            raise HTTPException(status_code=400, detail="m, ef_construction and ef_search apply to approximate search only")
+    return store.reindex(index, payload.target, model=payload.model, search=search, alias=payload.alias)
+
+
+@app.get("/aliases")
+def list_aliases():
+    return {"aliases": get_store().list_aliases()}
+
+
+@app.put("/aliases/{alias}")
+def set_alias(alias: str, payload: AliasSet):
+    get_store().set_alias(alias, payload.index)
+    return {"alias": alias, "index": payload.index}
+
+
+@app.delete("/aliases/{alias}")
+def delete_alias(alias: str):
+    if not get_store().delete_alias(alias):
+        raise HTTPException(status_code=404, detail=f"Alias {alias!r} not found")
+    return {"status": "deleted", "alias": alias}
 
 
 @app.post("/indexes", status_code=201)
@@ -294,7 +357,12 @@ def create_index(payload: IndexCreate):
 def list_models():
     """The embedding models an index can be created with."""
     store = get_store()
-    return {"default": store.default_model, "models": [describe_model(m) for m in store.models().values()]}
+    return {
+        "default": store.default_model,
+        "models": [describe_model(m) for m in store.models().values()],
+        "rerankers": [{"name": r.name, "model_id": r.model_id, "revision": r.revision, "max_tokens": r.max_seq_length,
+                       "languages": r.languages} for r in RERANKERS.values()],
+    }
 
 
 @app.delete("/indexes/{index}")

@@ -22,6 +22,7 @@ Everything is set with environment variables. The same variables apply to the se
 | `S3VAH_EMBED_THREADS` | ONNX Runtime's default (all cores) | threads per worker for embedding. Set it to about cores ÷ workers. |
 | `S3VAH_CACHE_MB` | no limit | memory for loaded indexes, per worker process, in MiB. Past it, the least recently used indexes are dropped and reloaded when next used. See [Operations](operations.md#memory). |
 | `S3VAH_CHUNK_OVERLAP` | `32` | tokens shared by consecutive chunks of a long text in the text API; `off` embeds only the first 256 tokens, as earlier versions did. See [Long documents](text-api.md#long-documents). |
+| `S3VAH_RERANK_CANDIDATES` | `50` | how many of a search's best matches a [re-ranked search](text-api.md#re-ranking) re-orders (1–1,000). More looks deeper and takes longer: about 4 ms each. |
 | `S3VAH_S3VECTORS_API` | `true` | `false` removes the [S3 Vectors API](s3-vectors.md) routes |
 | `S3VAH_S3VECTORS_SEARCH` | `exact` | how new S3 Vectors indexes are searched: `exact` or `approximate`. Existing indexes keep the mode they were created with. See [Operations](operations.md#approximate-search). |
 | `S3VAH_S3VECTORS_PRECISION` | `float32` | how new S3 Vectors indexes hold their vectors in memory: `float32`, `float16` or `int8`. See [Compressed vectors](operations.md#compressed-vectors). |
@@ -41,7 +42,7 @@ The default model is `sentence-transformers/all-MiniLM-L6-v2`, and an index can 
 | Variable | |
 |---|---|
 | `HF_HOME` | cache directory (default `~/.cache/huggingface`) |
-| `HF_HUB_OFFLINE=1` | never download; use the cache. The Docker image sets this, and has the default model built in. Build it with `--build-arg S3VAH_EXTRA_MODELS="NAME ..."` to build in others. |
+| `HF_HUB_OFFLINE=1` | never download; use the cache. The Docker image sets this, and has the default model built in. Build it with `--build-arg S3VAH_EXTRA_MODELS="NAME ..."` to build in others, the reranker `ms-marco-MiniLM-L6-v2` included. With Compose, set `S3VAH_EXTRA_MODELS` in your shell or `.env` before `docker compose up --build`. |
 
 ### Remote models
 

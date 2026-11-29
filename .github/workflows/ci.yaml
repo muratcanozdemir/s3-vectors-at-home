@@ -44,8 +44,8 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/huggingface
-          # The revisions pinned in vectorstore/embedding.py MODELS: bump them together.
-          key: hf-${{ runner.os }}-all-MiniLM-L6-v2-onnx-1110a243-multilingual-e8f8c211
+          # The revisions pinned in vectorstore/embedding.py MODELS and vectorstore/rerank.py RERANKERS: bump them together.
+          key: hf-${{ runner.os }}-all-MiniLM-L6-v2-onnx-1110a243-multilingual-e8f8c211-rerank-233902d2
       - name: Install dependencies (from committed lockfile)
         run: uv sync --locked --all-extras
       - name: Start MinIO
@@ -84,6 +84,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Build the image and start MinIO + API
+        # With the reranker built in, so the docs' re-ranking example runs.
+        env:
+          S3VAH_EXTRA_MODELS: ms-marco-MiniLM-L6-v2
         run: docker compose up -d --build
       - name: Wait for the API to report healthy
         # The container's own health check (GET /status) is what `docker ps` and orchestrators see.

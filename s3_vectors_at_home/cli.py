@@ -14,6 +14,7 @@ from vectorstore.core import (
     IndexCorruptError,
     IndexNotFoundError,
     IndexWriteConflictError,
+    NameTakenError,
     client_from_env,
     get_store,
 )
@@ -54,7 +55,7 @@ def cmd_bulk_upload(args):
 def cmd_search(args):
     flt = _json_arg(args.filter, "filter") if args.filter else None
     store = get_store()
-    how = {"index": args.index, "filter": flt, "exact": args.exact, "mode": args.mode}
+    how = {"index": args.index, "filter": flt, "exact": args.exact, "mode": args.mode, "rerank": args.rerank}
     if args.passages:
         for r in store.search_with_scores(args.query, args.top_k, passages=True, **how):
             print(f"{r['score']:.4f}  {r['doc_id']}  [{r['span'][0]}:{r['span'][1]}]")
@@ -151,6 +152,49 @@ def cmd_indexes_delete(args):
     print(f"Deleted index {args.name}")
 
 
+def cmd_reindex(args):
+    search = None
+    tuning = {"m": args.m, "ef_construction": args.ef_construction, "ef_search": args.ef_search}
+    store = get_store()
+    if args.approximate or args.exact or args.precision or any(v is not None for v in tuning.values()):
+        current = store.index_info(store.resolve(args.source))["search"]
+        mode = "approximate" if args.approximate else "exact" if args.exact else current["mode"]
+        search = {"mode": mode, "precision": args.precision or current.get("precision", "float32")}
+        if mode == "approximate":
+            search.update({k: v if v is not None else current.get(k) for k, v in tuning.items()})
+        elif any(v is not None for v in tuning.values()):
+            raise ValueError("--m, --ef-construction and --ef-search need an approximate target")
+
+    def progress(done, total):
+        print(f"\r{done:,} / {total:,} documents", end="", file=sys.stderr, flush=True)
+
+    result = store.reindex(args.source, args.target, model=args.model, search=search, alias=args.alias,
+                           progress=progress)
+    print(file=sys.stderr)
+    moved = f"; alias {result['alias']} now points to it" if result["alias"] else ""
+    print(f"Reindexed {result['source']} into {result['target']}: {result['documents']:,} documents "
+          f"in {result['seconds']:.1f} s ({result['passes']} pass(es)){moved}")
+
+
+def cmd_aliases_list(_args):
+    aliases = get_store().list_aliases()
+    for alias, index in aliases.items():
+        print(f"{alias} -> {index}")
+    if not aliases:
+        print("No aliases.")
+
+
+def cmd_aliases_set(args):
+    get_store().set_alias(args.alias, args.index)
+    print(f"Alias {args.alias} -> {args.index}")
+
+
+def cmd_aliases_delete(args):
+    if not get_store().delete_alias(args.alias):
+        raise ValueError(f"no alias {args.alias!r}")
+    print(f"Deleted alias {args.alias}")
+
+
 def cmd_backup(args):
     catalog = backup.backup(client_from_env(), BUCKET, args.dir)
     total = sum(f["bytes"] for f in catalog["files"].values())
@@ -200,6 +244,7 @@ def main():
     s.add_argument("--exact", action="store_true", help="On an approximate index, compare against every vector")
     s.add_argument("--mode", choices=["vector", "keyword", "hybrid"], default="vector",
                    help="vector: by meaning (default); keyword: by words (BM25); hybrid: both, fused")
+    s.add_argument("--rerank", action="store_true", help="Re-order the best 50 matches with a cross-encoder")
     s.set_defaults(func=cmd_search)
 
     g = subp.add_parser("get", parents=[index_opt], help="Get a document by id")
@@ -248,6 +293,31 @@ def main():
     cp.add_argument("name", nargs="?", default=DEFAULT_INDEX)
     cp.set_defaults(func=cmd_indexes_compact)
 
+    rx = subp.add_parser("reindex", help="Copy an index into a new one, embedding every document again")
+    rx.add_argument("source", help="the index (or alias) to copy")
+    rx.add_argument("target", help="the new index")
+    rx.add_argument("--model", help="the new index's embedding model (default: the source's)")
+    how = rx.add_mutually_exclusive_group()
+    how.add_argument("--approximate", action="store_true", help="the new index searches approximately")
+    how.add_argument("--exact", action="store_true", help="the new index searches exactly")
+    rx.add_argument("--m", type=int)
+    rx.add_argument("--ef-construction", type=int)
+    rx.add_argument("--ef-search", type=int)
+    rx.add_argument("--precision", choices=["float32", "float16", "int8"])
+    rx.add_argument("--alias", help="point this alias at the new index once it has caught up")
+    rx.set_defaults(func=cmd_reindex)
+
+    al = subp.add_parser("aliases", help="List, set or delete index aliases")
+    als = al.add_subparsers(dest="aliases_cmd", required=True)
+    als.add_parser("list", help="List aliases").set_defaults(func=cmd_aliases_list)
+    a = als.add_parser("set", help="Point an alias at an index (creating or moving it)")
+    a.add_argument("alias")
+    a.add_argument("index")
+    a.set_defaults(func=cmd_aliases_set)
+    a = als.add_parser("delete", help="Delete an alias (its index stays)")
+    a.add_argument("alias")
+    a.set_defaults(func=cmd_aliases_delete)
+
     bk = subp.add_parser("backup", help="Back up every index (text API and S3 Vectors) to a new local directory")
     bk.add_argument("dir", help="directory to create (or an empty one)")
     bk.set_defaults(func=cmd_backup)
@@ -270,6 +340,7 @@ def main():
         IndexCorruptError,
         BackupError,
         ModelUnavailableError,
+        NameTakenError,
     ) as e:
         msg = {
             IndexNotFoundError: f"index {e.args[0]!r} not found",

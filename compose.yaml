@@ -4,7 +4,11 @@ include:
 
 services:
   api:
-    build: .
+    build:
+      context: .
+      args:
+        # Models to build into the image besides the default, e.g. the reranker ms-marco-MiniLM-L6-v2.
+        S3VAH_EXTRA_MODELS: ${S3VAH_EXTRA_MODELS:-}
     image: s3-vectors-at-home:local
     environment:
       MINIO_ENDPOINT: minio:9000

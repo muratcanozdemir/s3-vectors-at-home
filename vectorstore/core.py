@@ -41,6 +41,12 @@ from vectorstore.fulltext import (
     top,
 )
 from vectorstore.remote_embedding import RemoteModelSpec
+from vectorstore.rerank import (
+    DEFAULT_RERANKER,
+    OnnxReranker,
+    rerank_candidates_from_env,
+    reranker_spec,
+)
 from vectorstore.vectors import (
     APPROXIMATE,
     FLOAT32,
@@ -93,6 +99,14 @@ FORMAT = 4
 INDEX_PREFIX = "indexes/"
 MANIFEST_SUFFIX = ".manifest.json"
 SEGMENT_PREFIX = "segments/"
+ALIASES_KEY = "aliases.json"  # the text API's aliases: {"aliases": {alias: index}}
+# How long a worker trusts the aliases it has read, before checking again:
+# an alias moved by another worker is seen by every worker within this.
+ALIAS_TTL_S = 1.0
+# Reindexing: documents embedded and written per batch, and how many passes
+# it makes to catch up with writes to the source made during the copy.
+REINDEX_BATCH = 256
+REINDEX_ROUNDS = 5
 GRAPH_PREFIX = "graphs/"  # saved HNSW graphs: graphs/{index}/{incarnation}.hnsw
 SEGMENT_MAGIC = b"S3VAH-SEG\x01"
 
@@ -168,6 +182,10 @@ class ObjectNotFoundError(Exception):
 
 class IndexNotFoundError(LookupError):
     """The named index doesn't exist (create it first)."""
+
+
+class NameTakenError(Exception):
+    """An index or alias name that's taken, or an index still named by aliases."""
 
 
 class IndexAlreadyExistsError(Exception):
@@ -949,6 +967,7 @@ class VectorStore:
         graph_builder: ThreadPoolExecutor | None = None,
         graph_build_threads: int | None = None,
         embedder_factory=None,
+        reranker_factory=None,
         models: dict | None = None,
         default_model: str | None = None,
         graph_save: bool | None = None,
@@ -987,7 +1006,9 @@ class VectorStore:
         new text indexes use when none is given (default: all-MiniLM-L6-v2).
         `embedder` is the default model's embedder; `embedder_factory(name)`
         loads another model's the first time an index created with it is
-        used (default: `load_embedder` of its spec).
+        used (default: `load_embedder` of its spec). `reranker_factory(name)`
+        loads a reranker the first time a search asks for it (default:
+        OnnxReranker.from_hub).
         """
         if compaction not in ("background", "inline", "off"):
             raise ValueError("compaction must be 'background', 'inline' or 'off'")
@@ -1007,11 +1028,15 @@ class VectorStore:
             self._embedders[getattr(embedder, "name", self._default_model)] = embedder
         self._embedder_factory = embedder_factory or (lambda name: load_embedder(self._models[name]))
         self._embedders_lock = threading.Lock()
+        self._reranker_factory = reranker_factory or OnnxReranker.from_hub
+        self._rerankers: dict[str, object] = {}
+        self._rerank_candidates = rerank_candidates_from_env()
         self._dims: dict[str, int] = {}
         self._bucket = bucket
         self._lock = threading.Lock()
         self._io = io_pool or ThreadPoolExecutor(max_workers=io_workers, thread_name_prefix="vectorstore-io")
         self._cache: dict[str, _Cached] = {}
+        self._aliases: tuple[float, str | None, dict] | None = None  # (read at, etag, {alias: index})
         self._cache_budget = cache or IndexCache()
         self._graph_build = graph_build
         self._graph_builder = graph_builder
@@ -1046,6 +1071,96 @@ class VectorStore:
 
     def _segdir(self, name: str, incarnation: str | None = None) -> str:
         return self._prefix + _segment_dir(name, incarnation)
+
+    def resolve(self, name: str) -> str:
+        """The index `name` names: itself, or the index it's an alias of."""
+        return self._resolve(name)
+
+    def _resolve(self, name: str) -> str:
+        """The index `name` names: itself, or the index it's an alias of.
+        Checks the name first. Only the text API has aliases."""
+        self._check_name(name)
+        if self._raw or name == self._default:
+            return name
+        return self._alias_map().get(name, name)
+
+    def _alias_map(self, fresh: bool = False) -> dict[str, str]:
+        """{alias: index}, re-read at most every ALIAS_TTL_S (or now, if `fresh`)."""
+        cached = self._aliases
+        if not fresh and cached is not None and time.monotonic() - cached[0] < ALIAS_TTL_S:
+            return cached[2]
+        key = self._prefix + ALIASES_KEY
+        etag = self._etag(key)
+        if etag is None:
+            aliases = {}
+        elif cached is not None and cached[1] == etag:
+            aliases = cached[2]
+        else:
+            blob, etag = self._get_with_etag(key)
+            aliases = json.loads(blob)["aliases"]
+        self._aliases = (time.monotonic(), etag, aliases)
+        return aliases
+
+    def _change_aliases(self, change) -> dict[str, str]:
+        """Apply `change(aliases) -> aliases` by compare-and-swap; returns the new map."""
+        key = self._prefix + ALIASES_KEY
+        for _ in range(INDEX_WRITE_ATTEMPTS):
+            try:
+                blob, etag = self._get_with_etag(key)
+                current = json.loads(blob)["aliases"]
+            except ObjectNotFoundError:
+                etag, current = None, {}
+            new = change(dict(current))
+            try:
+                etag = self._put_conditional(key, json.dumps({"aliases": new}, sort_keys=True).encode(), etag)
+            except _WriteConflict:
+                time.sleep(random.uniform(0, INDEX_WRITE_BACKOFF_CAP_S))
+                continue
+            self._aliases = (time.monotonic(), etag, new)
+            return new
+        raise IndexWriteConflictError("the aliases kept changing; retry")
+
+    def list_aliases(self) -> dict[str, str]:
+        """{alias: index} of every alias, sorted by alias."""
+        return dict(sorted(self._alias_map(fresh=True).items()))
+
+    def set_alias(self, alias: str, index: str) -> None:
+        """Point `alias` at `index`, creating it or moving it. Every route and
+        method that takes an index takes an alias too, and works on the index
+        it points to; moving it is atomic, so a reader sees the old index or
+        the new one. NameTakenError if `alias` is an index's name or `index`
+        is an alias; IndexNotFoundError if `index` doesn't exist."""
+        if self._raw:
+            raise ValueError("only text indexes have aliases")
+        self._check_name(alias)
+        self._check_name(index)
+        if alias == self._default or self._read_manifest(alias) is not None:
+            raise NameTakenError(f"{alias!r} is an index; an alias needs a name of its own")
+        if index != self._default and self._read_manifest(index) is None:
+            if index in self._alias_map(fresh=True):
+                raise NameTakenError(f"{index!r} is an alias; point {alias!r} at an index")
+            raise IndexNotFoundError(index)
+
+        def change(aliases):
+            if index in aliases:
+                raise NameTakenError(f"{index!r} is an alias; point {alias!r} at an index")
+            return {**aliases, alias: index}
+
+        self._change_aliases(change)
+
+    def delete_alias(self, alias: str) -> bool:
+        """Remove `alias` (its index stays). False if there's no such alias."""
+        self._check_name(alias)
+        if alias not in self._alias_map(fresh=True):
+            return False
+        found = []
+
+        def change(aliases):
+            found.append(aliases.pop(alias, None) is not None)
+            return aliases
+
+        self._change_aliases(change)
+        return found[-1]
 
     def _check_name(self, name: str) -> None:
         if self._name_re is _INDEX_NAME_RE:
@@ -1182,6 +1297,20 @@ class VectorStore:
                     logger.info("embedding model loaded",
                                 extra={"model": model, "seconds": round(time.perf_counter() - started, 3)})
         return embedder
+
+    def _reranker(self, name: str):
+        """Reranker `name`, loaded on first use. Raises ModelUnavailableError."""
+        reranker = self._rerankers.get(name)
+        if reranker is None:
+            with self._embedders_lock:
+                reranker = self._rerankers.get(name)
+                if reranker is None:
+                    started = time.perf_counter()
+                    reranker = self._rerankers[name] = self._reranker_factory(name)
+                    metrics.model_loads.labels(name).inc()
+                    logger.info("reranker loaded", extra={"model": name,
+                                                          "seconds": round(time.perf_counter() - started, 3)})
+        return reranker
 
     def _embed_many(self, texts: list[str], model: str | None = None, queries: bool = False) -> np.ndarray:
         """Embed `texts` with `model`: as search queries if `queries` (a
@@ -1870,6 +1999,8 @@ class VectorStore:
             dim = dim or self._embedding_dim(model)
         if name == self._default or self._etag(self._v3key(name)) is not None:
             raise IndexAlreadyExistsError(name)
+        if not self._raw and name in self._alias_map(fresh=True):
+            raise NameTakenError(f"{name!r} is an alias; pick another name for the index")
         with self._lock:
             try:
                 self._create(name, dim, [], metric, config, search, model)
@@ -1927,6 +2058,14 @@ class VectorStore:
         self._check_name(name)
         if name == self._default:
             raise ValueError("the default index can't be deleted")
+        if not self._raw:
+            aliases = self._alias_map(fresh=True)
+            if name in aliases:
+                raise NameTakenError(f"{name!r} is an alias of {aliases[name]!r}; delete the alias, not the index")
+            pointing = sorted(a for a, target in aliases.items() if target == name)
+            if pointing:
+                raise NameTakenError(f"aliases {', '.join(map(repr, pointing))} point to {name!r}; "
+                                     "move or delete them first")
         with self._lock:
             had_v3 = self._etag(self._v3key(name)) is not None
             if had_v3:
@@ -1946,10 +2085,79 @@ class VectorStore:
                 + [self._graph_key(name, got[0]["incarnation"])]
             )
 
+    def reindex(
+        self,
+        source: str,
+        target: str,
+        model: str | None = None,
+        search: dict | None = None,
+        alias: str | None = None,
+        batch_size: int = REINDEX_BATCH,
+        progress=None,
+    ) -> dict:
+        """Copy text index `source` (or the index an alias names) into a new
+        index `target`, embedding every document again: with `model` and
+        `search` (see `create_index`; default: the source's). To move to a
+        new model, or a new search or precision setting, without downtime.
+
+        Writes to the source during the copy aren't lost: after the copy,
+        documents added, changed or deleted since are copied again, until a
+        pass finds nothing new (at most REINDEX_ROUNDS passes). Then, with
+        `alias`, the alias is pointed at `target`, so clients using it move
+        over at once. A source that never stops changing raises
+        IndexWriteConflictError, leaving `target` a near copy and the alias
+        where it was.
+
+        `progress(copied, total)` is called after each batch. Returns
+        {"source", "target", "documents", "passes", "seconds", "alias"}.
+        """
+        if self._raw:
+            raise ValueError("only text indexes can be reindexed")
+        source = self._resolve(source)
+        if alias is not None:
+            self._check_name(alias)
+            if alias == self._default or self._read_manifest(alias) is not None:
+                raise NameTakenError(f"{alias!r} is an index; an alias needs a name of its own")
+        info = self.index_info(source)
+        self.create_index(target, search=search if search is not None else info["search"], model=model or info["model"])
+        started = time.perf_counter()
+        copied: dict[str, tuple[str, dict]] = {}
+        for passes in range(1, REINDEX_ROUNDS + 1):
+            with self._lock:
+                docs = self._ensure(source).state.docs.values()
+                snapshot = {d["doc_id"]: (d["text"], d["metadata"]) for d in docs}
+            todo = [d for d, v in snapshot.items() if copied.get(d) != v]
+            gone = [d for d in copied if d not in snapshot]
+            if not todo and not gone:
+                break
+            for i in range(0, len(todo), batch_size):
+                part = todo[i: i + batch_size]
+                self.add_documents([(d, snapshot[d][0], _copy_metadata(snapshot[d][1])) for d in part], index=target)
+                copied.update((d, snapshot[d]) for d in part)
+                if progress is not None:
+                    progress(len(copied), len(snapshot))
+            if gone:
+                with self._lock:
+                    self._commit(target, [(None, d, None, None, None, None) for d in gone], lambda state: True)
+                self._after_write(target)
+                for d in gone:
+                    del copied[d]
+        else:
+            raise IndexWriteConflictError(
+                f"index {source!r} kept changing during {REINDEX_ROUNDS} passes; {target!r} is a near copy"
+                + (f", and {alias!r} wasn't moved" if alias else ""))
+        if alias is not None:
+            self.set_alias(alias, target)
+        seconds = round(time.perf_counter() - started, 3)
+        logger.info("index reindexed", extra={"source": source, "target": target, "documents": len(copied),
+                                              "passes": passes, "seconds": seconds, "alias": alias})
+        return {"source": source, "target": target, "documents": len(copied), "passes": passes, "seconds": seconds,
+                "alias": alias}
+
     def compact(self, index: str = DEFAULT_INDEX) -> dict:
         """Merge all of an index's segments, dropping overwritten and deleted
         records, and delete orphaned segments. Returns `index_stats` after."""
-        self._check_name(index)
+        index = self._resolve(index)
         with self._lock:
             self._ensure(index)
         self._compact_timed(index, full=True)
@@ -1962,7 +2170,7 @@ class VectorStore:
         held in memory, "float32", "float16" or "int8"; graph_ready: whether
         an approximate index's graph is built, so searches use it, or still
         exact)."""
-        self._check_name(index)
+        index = self._resolve(index)
         with self._lock:
             cached = self._ensure(index)
             entries = cached.manifest["segments"]
@@ -1984,7 +2192,7 @@ class VectorStore:
         """Add or overwrite [(key, vector, metadata)] as one write; the last
         occurrence of a repeated key wins. Raises ValueError for a vector of
         the wrong dimension, with NaN/infinity, or all zero on a cosine index."""
-        self._check_name(index)
+        index = self._resolve(index)
         batch: dict[str, tuple[np.ndarray, dict]] = {}
         for key, vector, metadata in items:
             if not isinstance(key, str) or not key:
@@ -2019,7 +2227,7 @@ class VectorStore:
 
     def get_vectors(self, index: str, keys) -> list[dict]:
         """[{"key", "vector", "metadata"}] for the keys that exist, in request order."""
-        self._check_name(index)
+        index = self._resolve(index)
         with self._lock:
             state = self._ensure(index).state
             out = []
@@ -2034,7 +2242,7 @@ class VectorStore:
         """Up to `limit` vectors with keys > `after`, in key order, restricted to
         those where hash(key) % segment[0] == segment[1] (for parallel
         listing). Returns (vectors, last_key_or_None_if_done)."""
-        self._check_name(index)
+        index = self._resolve(index)
         count, part = segment
         with self._lock:
             state = self._ensure(index).state
@@ -2049,7 +2257,7 @@ class VectorStore:
 
     def delete_vectors(self, index: str, keys) -> None:
         """Delete these keys; ones that don't exist are ignored."""
-        self._check_name(index)
+        index = self._resolve(index)
         keys = list(dict.fromkeys(keys))
         if not keys:
             return
@@ -2079,7 +2287,7 @@ class VectorStore:
         and for a hybrid search "fused"}, and its "distance" only if the
         vector search found it.
         """
-        self._check_name(index)
+        index = self._resolve(index)
         q = None
         if vector is not None:
             q = np.asarray(vector, dtype=np.float32).reshape(1, -1)
@@ -2130,7 +2338,7 @@ class VectorStore:
         the last occurrence wins. Returns the number of distinct documents
         written.
         """
-        self._check_name(index)
+        index = self._resolve(index)
         batch: dict[str, tuple[str, dict]] = {}
         for doc in docs:
             doc_id, text, metadata = (*doc, None) if len(doc) == 2 else doc
@@ -2171,7 +2379,7 @@ class VectorStore:
 
     def get_document(self, doc_id: str, index: str = DEFAULT_INDEX):
         """{"doc_id", "text", "metadata"}, or None if there's no such document."""
-        self._check_name(index)
+        index = self._resolve(index)
         with self._lock:
             state = self._ensure(index).state
             key = state.by_id.get(doc_id)
@@ -2182,7 +2390,7 @@ class VectorStore:
             raise ValueError("skip must not be negative")
         if not 0 <= limit <= MAX_PAGE_SIZE:
             raise ValueError(f"limit must be between 0 and {MAX_PAGE_SIZE}")
-        self._check_name(index)
+        index = self._resolve(index)
         with self._lock:
             state = self._ensure(index).state
             page = sorted(state.by_id)[skip: skip + limit]
@@ -2199,7 +2407,7 @@ class VectorStore:
         is guaranteed. (If another process deleted it concurrently, both
         report True, as idempotent deletes do.)
         """
-        self._check_name(index)
+        index = self._resolve(index)
         found = False
 
         def check(state: _IndexState) -> bool:
@@ -2225,7 +2433,7 @@ class VectorStore:
         reading and committing, the update is redone on top of its version,
         so a merge never loses a concurrent change to other keys.
         """
-        self._check_name(index)
+        index = self._resolve(index)
         validate_doc_id(doc_id)
         if not isinstance(metadata, dict):
             raise ValueError("metadata must be a JSON object")  # noqa: TRY004 -- API maps ValueError to 400
@@ -2284,7 +2492,7 @@ class VectorStore:
         write. Returns how many were deleted. A document changed by another
         writer meanwhile is deleted only if its new version still matches.
         An empty filter is refused: delete the index instead."""
-        self._check_name(index)
+        index = self._resolve(index)
         if not filter:
             raise ValueError("delete by filter needs a non-empty filter (to delete everything, delete the index)")
         validate_filter(filter)
@@ -2318,10 +2526,11 @@ class VectorStore:
         filter: dict | None = None,
         exact: bool = False,
         mode: str = "vector",
+        rerank: bool | str = False,
     ) -> list[str]:
         """doc_ids of the top_k best matching documents, best first."""
         return [r["doc_id"] for r in self.search_with_scores(query, top_k, index=index, filter=filter, exact=exact,
-                                                              mode=mode)]
+                                                              mode=mode, rerank=rerank)]
 
     def search_with_scores(
         self,
@@ -2332,6 +2541,7 @@ class VectorStore:
         passages: bool = False,
         exact: bool = False,
         mode: str = "vector",
+        rerank: bool | str = False,
     ) -> list[dict]:
         """Top_k matches as [{"doc_id", "score", "metadata"}], best first.
 
@@ -2352,6 +2562,13 @@ class VectorStore:
           similarity) if the vector search found the document, "keyword"
           (BM25) if it shares words with the query.
 
+        `rerank` (True, or a reranker's name; see vectorstore.rerank)
+        re-orders the best S3VAH_RERANK_CANDIDATES matches (default 50; or top_k, if more)
+        with a cross-encoder, reading the query and each match's passage
+        together. `score` is then its relevance (0..1), and "scores" also
+        has the score the match was found with, under the mode's name
+        ("vector", "keyword" or "fused"), and "rerank".
+
         `filter` (see vectorstore.filters) restricts the search to documents
         whose metadata matches. A long document is split into chunks, and
         scores as its closest chunk; with `passages`, each match also has
@@ -2361,20 +2578,20 @@ class VectorStore:
         """
         if not 1 <= top_k <= MAX_TOP_K:
             raise ValueError(f"top_k must be between 1 and {MAX_TOP_K}")
-        self._check_name(index)
+        index = self._resolve(index)
         if filter:
             validate_filter(filter)
         return self.search_many([{"query": query, "top_k": top_k, "filter": filter, "passages": passages,
-                                   "exact": exact, "mode": mode}], index=index)[0]
+                                   "exact": exact, "mode": mode, "rerank": rerank}], index=index)[0]
 
     def search_many(self, queries: list[dict], index: str = DEFAULT_INDEX) -> list[list[dict]]:
         """Several searches of one index at once: each of `queries` is
         {"query", and optionally "top_k", "filter", "passages", "exact",
-        "mode"}, as `search_with_scores` takes them. Returns each one's
-        results, in order. Faster than one by one: the queries are embedded
-        in one call. Everything is validated first, so one bad query fails
-        them all."""
-        self._check_name(index)
+        "mode", "rerank"}, as `search_with_scores` takes them. Returns each
+        one's results, in order. Faster than one by one: the queries are
+        embedded in one call. Everything is validated first, so one bad
+        query fails them all."""
+        index = self._resolve(index)
         if not 1 <= len(queries) <= MAX_BATCH_QUERIES:
             raise ValueError(f"a batch takes 1 to {MAX_BATCH_QUERIES} queries")
         reqs = []
@@ -2389,12 +2606,21 @@ class VectorStore:
                 raise ValueError(f"query {i}: mode must be one of {list(SEARCH_MODES)}")
             if q.get("filter"):
                 validate_filter(q["filter"])
-            reqs.append((text, top_k, q.get("filter") or None, bool(q.get("passages")), bool(q.get("exact")), mode))
-        embedded = [i for i, r in enumerate(reqs) if r[5] != "keyword"]
+            rerank = q.get("rerank") or None
+            if rerank is True:
+                rerank = DEFAULT_RERANKER
+            elif rerank is not None:
+                if not isinstance(rerank, str):
+                    raise ValueError(f"query {i}: rerank must be true, false or a reranker's name")
+                reranker_spec(rerank)
+            reqs.append({"text": text, "top_k": top_k, "filter": q.get("filter") or None,
+                         "passages": bool(q.get("passages")), "exact": bool(q.get("exact")), "mode": mode,
+                         "rerank": rerank})
+        embedded = [i for i, r in enumerate(reqs) if r["mode"] != "keyword"]
         model = self._index_model(index)
 
         def embed(model):
-            vecs = self._embed_many([reqs[i][0] for i in embedded], model, queries=True) if embedded else None
+            vecs = self._embed_many([reqs[i]["text"] for i in embedded], model, queries=True) if embedded else None
             return {i: vecs[n] for n, i in enumerate(embedded)}
 
         vectors = embed(model)
@@ -2408,13 +2634,15 @@ class VectorStore:
             if embedded and state.model != model:
                 raise IndexWriteConflictError(f"index {index!r} keeps being re-created; retry the search")
             out = []
-            for i, (text, top_k, flt, passages, exact, mode) in enumerate(reqs):
+            for i, r in enumerate(reqs):
+                mode = r["mode"]
+                k = max(r["top_k"], self._rerank_candidates) if r["rerank"] else r["top_k"]
                 if mode == "vector":
                     found = [(doc, chunk, {"distance": d}) for d, doc, chunk in
-                             state.search(vectors[i][None, :], top_k, flt, exact)]
+                             state.search(vectors[i][None, :], k, r["filter"], r["exact"])]
                 else:
-                    found = state.ranked(vectors[i][None, :] if mode == "hybrid" else None, [(None, text)], top_k,
-                                         flt, exact)
+                    found = state.ranked(vectors[i][None, :] if mode == "hybrid" else None, [(None, r["text"])], k,
+                                         r["filter"], r["exact"])
                 hits = []
                 for doc, chunk, scores in found:
                     hit = {"doc_id": doc["doc_id"], "score": _text_score(mode, scores),
@@ -2425,16 +2653,38 @@ class VectorStore:
                             hit["scores"]["vector"] = float(1.0 - scores["distance"] / 2.0)
                         if scores["text"] is not None:
                             hit["scores"]["keyword"] = float(scores["text"])
-                    if passages:
+                    if r["passages"] or r["rerank"]:
                         start, end = doc["spans"][chunk] if "spans" in doc else (0, len(doc["text"]))
                         hit["passage"] = doc["text"][start:end]
                         hit["span"] = [start, end]
                     hits.append(hit)
                 out.append(hits)
-            return out
+        # Re-ranking reads every candidate with the query: tens of
+        # milliseconds, so outside the lock.
+        for r, hits in zip(reqs, out):
+            if r["rerank"]:
+                hits[:] = self._rerank(r["rerank"], r["text"], hits, r["mode"], r["top_k"])
+            if r["rerank"] and not r["passages"]:
+                for hit in hits:
+                    del hit["passage"], hit["span"]
+        return out
+
+    def _rerank(self, name: str, query: str, hits: list[dict], mode: str, top_k: int) -> list[dict]:
+        if not hits:
+            return hits
+        reranker = self._reranker(name)
+        started = time.perf_counter()
+        relevance = reranker.score(query, [h["passage"] for h in hits])
+        metrics.rerank_duration.labels(name).observe(time.perf_counter() - started)
+        found_by = {"vector": "vector", "keyword": "keyword", "hybrid": "fused"}[mode]
+        for hit, rel in zip(hits, relevance.tolist()):
+            hit["scores"] = {**hit.get("scores", {}), found_by: hit["score"], "rerank": rel}
+            hit["score"] = rel
+        order = sorted(range(len(hits)), key=lambda j: -hits[j]["score"])  # stable: ties keep the search's order
+        return [hits[j] for j in order[:top_k]]
 
     def count_documents(self, index: str = DEFAULT_INDEX) -> int:
-        self._check_name(index)
+        index = self._resolve(index)
         with self._lock:
             return len(self._ensure(index).state.docs)
 
@@ -2450,7 +2700,7 @@ class VectorStore:
 
     def embedding_model_name(self, index: str = DEFAULT_INDEX) -> str:
         """The embedding model text index `index` was created with."""
-        self._check_name(index)
+        index = self._resolve(index)
         return self._index_model(index)
 
 

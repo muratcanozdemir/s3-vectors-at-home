@@ -169,6 +169,7 @@ curl -sf -X DELETE localhost:8000/indexes/backup-demo
 - **Choosing indexes:** `--index NAME` (repeatable) restores some of them: text API indexes by name, S3 Vectors ones as `BUCKET/INDEX`. `--dry-run` checks the backup and reports what would be restored.
 - **Not included:** indexes still in a layout older than manifests, because nothing has used them since an upgrade. The backup lists any it finds; any request to such an index migrates it, and then it can be backed up. Approximate indexes' saved graphs aren't backed up: after a restore, the first worker to load the index builds one and saves it.
 - **In Docker,** back up to a mounted directory, for example `docker compose run --rm --user "$(id -u):$(id -g)" -v "$PWD/backups:/backups" api s3-vectors-cli backup /backups/today`. A path inside the container disappears with it, and `--user` lets the container's process write to your directory (it runs as UID 10001 otherwise).
+- **Aliases** are backed up too. A restore puts back the aliases of the indexes it restores, keeping any alias the bucket already has under that name unless `--replace` is given.
 - **Compact first** (optional) for a smaller copy without overwritten or deleted documents.
 
 A bucket copy, for example with `mc mirror`, also works if writes are paused, or if it copies manifests last: a manifest copied before its newest segments points at objects the copy doesn't have.
@@ -206,6 +207,7 @@ scrape_configs:
 | `s3vah_graph_loads_total` | `result` (`used`, `missing`, `stale`, `damaged`, `unreadable`) | What became of the saved graph when an approximate index was loaded. Anything but `used` means a build. |
 | `s3vah_object_store_requests_total`, `s3vah_object_store_request_seconds` | `operation` (`get`, `put`, `head`, `delete`), `result` (`ok`, `not_found`, `conflict`, `error`) | Requests to MinIO, and how they ended. |
 | `s3vah_model_loads_total` | `model` | Embedding models loaded into memory. |
+| `s3vah_rerank_seconds` | `model` | Time to [re-rank](text-api.md#re-ranking) one search's candidates. |
 | `s3vah_embedding_requests_total` | `model`, `result` (`ok`, `retried`, `failed`) | Requests to [remote embedding models](configuration.md#remote-models). Retries mean the endpoint is busy or flaky; failures reached a client as a 503. |
 | `s3vah_build_info` | `version` | Always 1; which release is running. |
 
