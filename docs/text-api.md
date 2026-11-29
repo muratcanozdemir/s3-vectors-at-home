@@ -20,7 +20,7 @@ curl -sf localhost:8000/indexes | jq -e '.indexes | index("papers")'
 
 ```json
 {"status": "created", "index": "papers"}
-{"indexes": ["default", "papers"]}
+{"indexes": ["default", "papers"], "aliases": {}}
 ```
 
 Index names are 1–63 characters of `a-z`, `0-9` and `-`, and can't start or end with `-`. `DELETE /indexes/{name}` deletes an index and all its documents; `default` can't be deleted.
@@ -219,7 +219,7 @@ curl -sf -X DELETE localhost:8000/indexes/papers-v2
 
 ## Long documents
 
-The model reads at most 256 tokens (roughly 150–200 words) at a time. A longer text is split into chunks that fit, each sharing 32 tokens with the one before and never cutting a word in half, and every chunk gets its own vector. The document is still one document: getting, listing, counting, replacing and deleting work on the whole of it.
+The default model reads at most 256 tokens (roughly 150–200 words) at a time; other [models](#embedding-models) have their own window. A longer text is split into chunks that fit, each sharing 32 tokens with the one before (`S3VAH_CHUNK_OVERLAP`) and never cutting a word in half, and every chunk gets its own vector. The document is still one document: getting, listing, counting, replacing and deleting work on the whole of it.
 
 - **Scoring:** a document scores as its best-matching chunk, and appears at most once in the results. `top_k` counts documents, not chunks.
 - **Passages:** add `"passages": true` to a search, and each result also has `passage`, the text of that best chunk, and `span`, its `[start, end)` character offsets in the document's text. For a document that wasn't split, the passage is the whole text.
@@ -243,7 +243,7 @@ curl -sf -X DELETE localhost:8000/indexes/manuals
 {"matches": ["handbook"], "results": [{"doc_id": "handbook", "score": 0.2221, "metadata": {},
   "passage": "invoicing, tax codes and ledger reconciliation. Section 53 … The lighthouse keeper feeds the seagulls sardines at dawn. Section 1 … Section 10 covers invoicing, tax codes",
   "span": [3375, 4633]}]}
-{"status": "ok", "index": "manuals", "document_count": 2, "vector_count": 14, "segments": 1, "storage_bytes": 37620, "embedding_model": "all-MiniLM-L6-v2", "cache": {...}}
+{"status": "ok", "index": "manuals", "document_count": 2, "vector_count": 14, "search": "exact", "precision": "float32", "graph_ready": false, "segments": 1, "storage_bytes": 37620, "embedding_model": "all-MiniLM-L6-v2", "cache": {...}}
 ```
 
 The fact is in the middle of the handbook, far past its first 256 tokens. It's found in the chunk that contains it, which scores 0.22, while the best chunk of `ledger`, the same text without the fact, scores −0.09. Without chunking, both documents would have been embedded from the same opening and scored alike. (The passage is shortened here with `…`.)
@@ -364,15 +364,15 @@ curl -sf -X POST localhost:8000/indexes/papers/compact | jq -e '.segments == 1'
 ```
 
 ```json
-{"status": "ok", "index": "papers", "document_count": 3, "vector_count": 3, "search": "exact", "graph_ready": false,
- "segments": 3, "storage_bytes": 6771, "embedding_model": "all-MiniLM-L6-v2",
- "cache": {"indexes": 2, "bytes": 11623, "max_bytes": null, "evictions": 0}}
+{"status": "ok", "index": "papers", "document_count": 3, "vector_count": 3, "search": "exact", "precision": "float32",
+ "graph_ready": false, "segments": 6, "storage_bytes": 10094, "embedding_model": "all-MiniLM-L6-v2",
+ "cache": {"indexes": 2, "bytes": 13938, "max_bytes": null, "evictions": 0}}
 {"status": "ok", "index": "papers", "document_count": 3, "segments": 1, "storage_bytes": 5008}
 ```
 
-`search` is `exact` or `approximate`. `graph_ready` says whether an approximate index's graph is built; until it is, its searches are exact. `cache` is this worker process's memory for loaded indexes, all of them; see [Operations](operations.md#memory).
+`search` is `exact` or `approximate`, and `precision` how the vectors are held in memory. `graph_ready` says whether an approximate index's graph is built; until it is, its searches are exact. `cache` is this worker process's memory for loaded indexes, all of them; see [Operations](operations.md#memory).
 
-Each write adds a small segment (three here: one upload, one bulk upload, one delete). Compaction normally runs by itself in the background, once there are enough segments to be worth merging. Calling it merges everything into one segment and reclaims the space held by overwritten and deleted documents. See [Operations](operations.md#compaction).
+Each write adds a small segment: eleven so far here, counting uploads, metadata updates and deletes. Compaction normally runs by itself in the background, once there are enough segments to be worth merging, which is why there are six, not eleven. Calling it merges everything into one segment and reclaims the space held by overwritten and deleted documents. See [Operations](operations.md#compaction).
 
 ## From Python
 
@@ -410,9 +410,9 @@ Errors come back as `{"detail": ...}` with these status codes:
 
 | Status | When |
 |---|---|
-| 400 | invalid input: a bad `doc_id`, metadata or filter (`{"detail": "unknown operator '$regex' for 'year'"}`); a bad index name; deleting `default` |
-| 404 | an unknown index or document |
-| 409 | creating an index that already exists |
+| 400 | invalid input: a bad `doc_id`, metadata or filter (`{"detail": "unknown operator '$regex' for 'year'"}`); a bad index name; deleting `default`; an expiry not in the future |
+| 404 | an unknown index, alias or document |
+| 409 | creating an index that already exists; a name taken by an index or an alias; deleting an index that aliases point to |
 | 422 | a malformed body or a parameter out of range, such as `top_k: 0` (FastAPI's validation format) |
 | 500 | the stored data is unreadable (`IndexCorruptError`); this is a server-side problem, not a bad request |
-| 503 | an embedding model this server can't load (see [Embedding models](#embedding-models)); or a write lost to concurrent writers for 30 seconds. It wasn't applied, so retry after `Retry-After` seconds. |
+| 503 | an embedding model or reranker this server can't load (see [Embedding models](#embedding-models) and [Re-ranking](#re-ranking)); a [remote model](configuration.md#remote-models) whose endpoint keeps failing, or whose settings changed since the index was created; a reindex whose source kept changing; or a write lost to concurrent writers for 30 seconds, which wasn't applied, so retry after `Retry-After` seconds. |

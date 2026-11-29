@@ -18,6 +18,7 @@ Everything is set with environment variables. The same variables apply to the se
 
 | Variable | Default | |
 |---|---|---|
+| `HOST`, `PORT` | `0.0.0.0`, `8000` | where `python -m api.serve`, which the Docker image runs, listens. With `uvicorn` directly, use its `--host` and `--port`. |
 | `WEB_CONCURRENCY` | `1` | API worker processes (read by uvicorn). Workers share the bucket safely. |
 | `S3VAH_EMBED_THREADS` | ONNX Runtime's default (all cores) | threads per worker for embedding. Set it to about cores ÷ workers. |
 | `S3VAH_CACHE_MB` | no limit | memory for loaded indexes, per worker process, in MiB. Past it, the least recently used indexes are dropped and reloaded when next used. See [Operations](operations.md#memory). |

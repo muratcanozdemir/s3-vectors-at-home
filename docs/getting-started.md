@@ -21,19 +21,21 @@ curl -sf localhost:8000/status | jq -e '.status == "ok"'
 ```
 
 ```json
-{"status": "ok", "index": "default", "document_count": 0, "segments": 0, "storage_bytes": 0, "embedding_model": "all-MiniLM-L6-v2"}
+{"status": "ok", "index": "default", "document_count": 0, "vector_count": 0, "search": "exact", "precision": "float32",
+ "graph_ready": false, "segments": 0, "storage_bytes": 0, "embedding_model": "all-MiniLM-L6-v2",
+ "cache": {...}}
 ```
 
 ### Using the published image
 
-Releases publish the image to GitHub Container Registry, tagged with the version (`0.1.0`), the minor version (`0.1`) and `latest`. To run it against your own MinIO:
+Releases publish the image to GitHub Container Registry, tagged with the version (`0.3.0`), the minor version (`0.3`) and `latest`. To run it against your own MinIO:
 
 <!-- docs-test: skip -->
 ```bash
 docker run -d -p 8000:8000 \
   -e MINIO_ENDPOINT=minio.example.internal:9000 \
   -e MINIO_ACCESS_KEY=... -e MINIO_SECRET_KEY=... \
-  ghcr.io/muratcanozdemir/s3-vectors-at-home:0.1
+  ghcr.io/muratcanozdemir/s3-vectors-at-home:0.3
 ```
 
 See [Configuration](configuration.md) for every setting.
@@ -44,7 +46,7 @@ See [Configuration](configuration.md) for every setting.
 ```bash
 pip install s3-vectors-at-home
 export MINIO_ENDPOINT=localhost:9000 MINIO_ACCESS_KEY=minioadmin MINIO_SECRET_KEY=minioadmin123
-uvicorn api.main:app --port 8000      # the server
+python -m api.serve                   # the server, on 0.0.0.0:8000 (HOST, PORT)
 s3-vectors-cli status                 # or the CLI
 ```
 

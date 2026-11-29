@@ -225,17 +225,9 @@ def cmd_restore(args):
     print(f"{'Would restore' if args.dry_run else 'Restored'} {len(names)} index(es)")
 
 
-def main():
-    # A CLI run is over in seconds: building an approximate index's graph
-    # would only make it wait at exit. Its searches are exact instead.
-    os.environ.setdefault("S3VAH_GRAPH_BUILD", "off")
-    # Warnings and errors only, on stderr (S3VAH_LOG_LEVEL=INFO shows more):
-    # stdout is the command's output.
-    try:
-        logs.configure(default_level="WARNING")
-    except ValueError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(2)
+def build_parser() -> argparse.ArgumentParser:
+    """The CLI's argument parser, every command and option (also read by
+    tests/test_docs_consistency.py, which checks the docs against it)."""
     ap = argparse.ArgumentParser(description="S3 Vectors at Home CLI")
     # Every document command takes --index, after the subcommand name.
     index_opt = argparse.ArgumentParser(add_help=False)
@@ -360,8 +352,21 @@ def main():
     rs.add_argument("--replace", action="store_true", help="overwrite indexes that exist already")
     rs.add_argument("--dry-run", action="store_true", help="check the backup and report what would be restored")
     rs.set_defaults(func=cmd_restore)
+    return ap
 
-    args = ap.parse_args()
+
+def main():
+    # A CLI run is over in seconds: building an approximate index's graph
+    # would only make it wait at exit. Its searches are exact instead.
+    os.environ.setdefault("S3VAH_GRAPH_BUILD", "off")
+    # Warnings and errors only, on stderr (S3VAH_LOG_LEVEL=INFO shows more):
+    # stdout is the command's output.
+    try:
+        logs.configure(default_level="WARNING")
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(2)
+    args = build_parser().parse_args()
     try:
         args.func(args)
     except (

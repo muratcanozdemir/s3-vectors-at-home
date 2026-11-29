@@ -1,6 +1,6 @@
 # Filters
 
-Both APIs filter on metadata with the same MongoDB-style language that Amazon S3 Vectors uses. A filter is a JSON object, passed as `filter` to `POST /search`, to `QueryVectors`, or to `s3-vectors-cli search --filter`.
+Both APIs filter on metadata with the same MongoDB-style language that Amazon S3 Vectors uses. A filter is a JSON object, passed as `filter` to `POST /search` (and batch searches), `POST /facets`, `POST /documents/delete` and `QueryVectors`, or as `--filter` to the CLI's `search`, `facets` and `delete`.
 
 ## Operators
 
