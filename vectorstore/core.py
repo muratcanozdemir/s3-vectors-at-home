@@ -77,6 +77,7 @@ FORMAT = 4
 INDEX_PREFIX = "indexes/"
 MANIFEST_SUFFIX = ".manifest.json"
 SEGMENT_PREFIX = "segments/"
+GRAPH_PREFIX = "graphs/"  # saved HNSW graphs: graphs/{index}/{incarnation}.hnsw
 SEGMENT_MAGIC = b"S3VAH-SEG\x01"
 
 # Compaction: after a write, segments are merged size-tiered, like a binary
@@ -181,6 +182,50 @@ class IndexCorruptError(RuntimeError):
 
 class _WriteConflict(Exception):
     """Internal: one conditional PUT lost a race."""
+
+
+class _SavedGraph:
+    """A saved HNSW graph's bytes, to start an index's graph from on load."""
+
+    def __init__(self, blob: bytes, incarnation: str, report):
+        self.blob, self.incarnation, self._report = blob, incarnation, report
+
+    def load_into(self, vectors: HnswVectors, searchable: np.ndarray, labels: np.ndarray) -> bool:
+        started = time.perf_counter()
+        try:
+            got = vectors.load_graph(self.blob, self.incarnation, searchable, labels)
+        except ValueError as e:
+            self._report("damaged", error=str(e))
+            return False
+        finally:
+            self.blob = None  # let it go: the graph holds what it needs
+        if got is None:
+            self._report("stale")
+            return False
+        self._report("used", **got, seconds=round(time.perf_counter() - started, 3))
+        return True
+
+
+class _PartsReader:
+    """A read()-able stream over buffers, for put_object, without joining them."""
+
+    def __init__(self, parts):
+        self._parts = [memoryview(p).cast("B") for p in parts]
+        self.length = sum(len(p) for p in self._parts)
+        self._i = self._at = 0
+
+    def read(self, size: int = -1) -> bytes:
+        out = []
+        want = self.length if size is None or size < 0 else size
+        while want > 0 and self._i < len(self._parts):
+            part = self._parts[self._i]
+            chunk = part[self._at: self._at + want]
+            out.append(chunk)
+            want -= len(chunk)
+            self._at += len(chunk)
+            if self._at >= len(part):
+                self._i, self._at = self._i + 1, 0
+        return b"".join(out)
 
 
 class _DocumentChanged(Exception):
@@ -452,8 +497,10 @@ class _IndexState:
         self.nbytes += 100 * (entries - self._filter_entries)
         self._filter_entries = entries
 
-    def apply(self, latest: dict[str, tuple]):
-        """Make each doc_id in `latest` ({doc_id: record}) match its record."""
+    def apply(self, latest: dict[str, tuple], saved_graph: "_SavedGraph | None" = None):
+        """Make each doc_id in `latest` ({doc_id: record}) match its record.
+        `saved_graph`, on a first apply, is a graph to start from (see
+        HnswVectors.load_graph) instead of building one."""
         if not latest:
             return
         keys = {doc_id: object_key_id(doc_id) for doc_id in latest}
@@ -514,7 +561,13 @@ class _IndexState:
                 filters.add(keys[rec[1]], rec[3])
         self.nbytes += _batch_bytes(self._vector_bytes, upserts, row)
         self._count_filter_bytes()
-        self.vectors.add(np.ascontiguousarray(searchable, dtype=np.float32), np.array(labels, dtype="int64"))
+        searchable = np.ascontiguousarray(searchable, dtype=np.float32)
+        label_array = np.array(labels, dtype="int64")
+        if saved_graph is not None and isinstance(self.vectors, HnswVectors) and saved_graph.load_into(
+            self.vectors, searchable, label_array
+        ):
+            return
+        self.vectors.add(searchable, label_array)
 
     def matching(self, filter: dict) -> set[int]:
         """Ids of the documents whose metadata matches `filter`."""
@@ -791,6 +844,7 @@ class VectorStore:
         graph_builder: ThreadPoolExecutor | None = None,
         graph_build_threads: int | None = None,
         embedder_factory=None,
+        graph_save: bool | None = None,
     ):
         """`prefix`, `default_index`, `index_name_re` and `raw_vectors` let one
         bucket hold several independent namespaces of indexes (the S3
@@ -848,6 +902,9 @@ class VectorStore:
         self._graph_build = graph_build
         self._graph_builder = graph_builder
         self._graph_build_threads = graph_build_threads or build_threads_from_env()
+        # Save approximate indexes' graphs, and start from them on load
+        # (default: S3VAH_GRAPH_SAVE, on). Never when graphs aren't built.
+        self._graph_save = (graph_save if graph_save is not None else graph_save_from_env()) and graph_build != "off"
         # Identifies this store's writes in manifests; see `_commit`.
         self._writer_id = uuid.uuid4().hex[:16]
         self._write_counter = 0
@@ -1040,7 +1097,49 @@ class VectorStore:
                 cached = self._ensure(index)
         return cached.state.model or DEFAULT_MODEL
 
-    def _new_state(self, manifest: dict) -> "_IndexState":
+    def _graph_key(self, name: str, incarnation: str) -> str:
+        return f"{self._prefix}{GRAPH_PREFIX}{name}/{incarnation}.hnsw"
+
+    def _save_graph(self, name: str, incarnation: str, vectors: HnswVectors) -> None:
+        """Save `vectors`' graph (called by it, holding the lock). The graph
+        is serialised now, as it is; uploading runs off the lock, on the
+        graph builder (inline when graphs build inline)."""
+        parts = vectors.snapshot(incarnation)
+        if parts is None:
+            return
+        key = self._graph_key(name, incarnation)
+
+        def upload():
+            started = time.perf_counter()
+            try:
+                size = self._put_parts(key, parts)
+            except Exception:
+                metrics.graph_saves.labels("failed").inc()
+                logger.warning("saving an HNSW graph failed; the next build or growth retries it",
+                               extra={"index": self._display(name)}, exc_info=True)
+                return
+            metrics.graph_saves.labels("saved").inc()
+            logger.info("HNSW graph saved", extra={
+                "index": self._display(name), "bytes": size, "seconds": round(time.perf_counter() - started, 3),
+            })
+
+        if self._graph_build != "background":
+            upload()
+            return
+        try:
+            self._graph_builder.submit(upload)
+        except RuntimeError:
+            pass  # shutting down: the next start builds (and saves) it again
+
+    def _put_parts(self, key: str, parts: list) -> int:
+        """Unconditionally PUT the concatenation of `parts` (buffers), without
+        joining them in memory first. Returns the size."""
+        reader = _PartsReader(parts)
+        with metrics.object_store_request("put"):
+            self._client.put_object(self._bucket, key, reader, reader.length)
+        return reader.length
+
+    def _new_state(self, manifest: dict, name: str | None = None) -> "_IndexState":
         dim = manifest["dim"]
         search = manifest.get("search") or search_config()
         vectors = None
@@ -1060,6 +1159,9 @@ class VectorStore:
                 build_threads=self._graph_build_threads,
                 build=self._graph_build != "off",
             )
+            if self._graph_save and name is not None:
+                incarnation = manifest["incarnation"]
+                vectors.saver = lambda: self._save_graph(name, incarnation, vectors)
         state = _IndexState(dim, manifest.get("metric", "cosine"), manifest.get("raw", False), vectors)
         state.model = manifest.get("model") or (None if manifest.get("raw") else DEFAULT_MODEL)
         return state
@@ -1167,10 +1269,15 @@ class VectorStore:
             state = cached.state
         else:
             started = time.perf_counter()
+            saved_graph = None
+            if self._graph_save and entries and (manifest.get("search") or {}).get("mode") == APPROXIMATE:
+                # Fetched alongside the segments; usually as big as they are.
+                saved_graph = self._io.submit(self._get_if_exists, self._graph_key(name, manifest["incarnation"]))
             with _gc_paused():
                 latest = {d: r for d, r in _latest(self._fetch(manifest, entries)).items() if r[2] is not None}
-                state = self._new_state(manifest)
-                state.apply(latest)
+                state = self._new_state(manifest, name)
+                graph = self._start_from_saved_graph(name, manifest, saved_graph)
+                state.apply(latest, graph)
             seconds = time.perf_counter() - started
             metrics.index_loads.labels("full").inc()
             metrics.index_load_duration.labels("full").observe(seconds)
@@ -1181,6 +1288,32 @@ class VectorStore:
             return _Cached(etag, manifest, state, applied)
         state.apply(latest)
         return _Cached(etag, manifest, state, applied)
+
+    def _start_from_saved_graph(self, name: str, manifest: dict, saved) -> "_SavedGraph | None":
+        """The saved graph for `state.apply` to start from, or None."""
+        if saved is None:
+            return None
+        try:
+            blob = saved.result()
+        except Exception:
+            logger.warning("reading the saved HNSW graph failed; building one instead",
+                           extra={"index": self._display(name)}, exc_info=True)
+            metrics.graph_loads.labels("unreadable").inc()
+            return None
+        if blob is None:
+            metrics.graph_loads.labels("missing").inc()
+            return None
+        return _SavedGraph(blob, manifest["incarnation"], lambda outcome, **extra: self._graph_loaded(name, outcome, extra))
+
+    def _graph_loaded(self, name: str, outcome: str, extra: dict) -> None:
+        metrics.graph_loads.labels(outcome).inc()
+        fields = {"index": self._display(name), **extra}
+        if outcome == "used":
+            logger.info("HNSW graph loaded instead of built", extra=fields)
+        elif outcome == "damaged":
+            logger.warning("the saved HNSW graph is unusable; building one instead", extra=fields)
+        else:
+            logger.info("the saved HNSW graph is out of date; building one instead", extra=fields)
 
     # -- creating an index (and migrating older layouts) -----------------
 
@@ -1538,6 +1671,16 @@ class VectorStore:
             and obj.last_modified is not None
             and obj.last_modified.timestamp() < cutoff
         ]
+        # Graphs of earlier lives of the index (deleted by a process that
+        # died before cleaning up): never loaded again.
+        current = self._graph_key(name, manifest["incarnation"])
+        orphans += [
+            obj.object_name
+            for obj in self._client.list_objects(self._bucket, prefix=f"{self._prefix}{GRAPH_PREFIX}{name}/")
+            if obj.object_name != current
+            and obj.last_modified is not None
+            and obj.last_modified.timestamp() < cutoff
+        ]
         self._delete_quietly(orphans)
 
     # -- indexes --------------------------------------------------------------
@@ -1658,6 +1801,7 @@ class VectorStore:
             prefix = self._segdir(name, got[0]["incarnation"])
             self._delete_quietly(
                 [o.object_name for o in self._client.list_objects(self._bucket, prefix=prefix, recursive=True)]
+                + [self._graph_key(name, got[0]["incarnation"])]
             )
 
     def compact(self, index: str = DEFAULT_INDEX) -> dict:
@@ -2218,6 +2362,16 @@ def client_from_env() -> Minio:
 
 _store: VectorStore | None = None
 _store_init_lock = threading.Lock()
+
+
+def graph_save_from_env() -> bool:
+    """S3VAH_GRAPH_SAVE: save approximate indexes' graphs (default: on)."""
+    raw = os.environ.get("S3VAH_GRAPH_SAVE", "").strip().lower()
+    if raw in ("", "on", "true", "1"):
+        return True
+    if raw in ("off", "false", "0"):
+        return False
+    raise ValueError(f"S3VAH_GRAPH_SAVE must be on or off, not {raw!r}")
 
 
 def get_store() -> VectorStore:

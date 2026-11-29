@@ -23,9 +23,10 @@ An index is a small **manifest** plus immutable **segments**:
 vectors/                                   # the MinIO bucket
 ├── indexes/<name>.manifest.json           # which segments make up the index; the only object rewritten
 ├── segments/<name>/<incarnation>/<id>.seg # text, metadata and vectors (or delete markers) of one write
+├── graphs/<name>/<incarnation>.hnsw       # an approximate index's saved graph (rebuilt if missing)
 └── s3vectors/
     ├── _buckets/<vector-bucket>.json      # S3 Vectors bucket registry
-    └── <vector-bucket>/indexes/…, segments/…   # the same layout, per vector bucket
+    └── <vector-bucket>/indexes/…, segments/…, graphs/…   # the same layout, per vector bucket
 ```
 
 - **Writes** upload one segment holding just that write's documents, then append it to the manifest. A write therefore costs the same whether the index holds 50 documents or 50,000.
@@ -99,7 +100,11 @@ Measured on 100,000 clustered 384-dimension vectors, top 10:
 - **When it's worth it:** for large indexes searched often, without a filter or with broad filters. Below 2,000 vectors no graph is built at all, since exact search is already well under a millisecond.
 - **Recall:** the true top 10 came back for every test query here, but approximate means not guaranteed. Real embeddings are clustered, which suits graphs; data spread uniformly in many dimensions is much harder. Measure with your own data: send the same search with `"exact": true` and compare. Raising `ef_search` improves recall.
 - **Filters:** a filter that matches at most 20,000 vectors or 5% of the index is searched exactly over just those vectors, which is both fast and exact. A broader one searches the graph, skipping documents that don't match.
-- **Building the graph:** the graph is built in the background, with `S3VAH_GRAPH_BUILD_THREADS` threads, when the index is loaded and again after many deletes. Until it's built, searches are exact, and `/status` shows `"graph_ready": false`. For 100,000 vectors, loading took 1.6 s and the graph was ready 3 s later, using 8 threads. The graph isn't stored in MinIO, so each worker builds its own after a restart.
+- **Building the graph:** the graph is built in the background, with `S3VAH_GRAPH_BUILD_THREADS` threads, after many deletes, and when an index is loaded without a usable saved graph. Until it's built, searches are exact, and `/status` shows `"graph_ready": false`.
+- **Saved graphs:** a newly built graph is saved to MinIO, as `graphs/INDEX/INCARNATION.hnsw` next to the index. It's saved again once a quarter more vectors have been added since. A worker that loads the index starts from the saved graph instead of building one, so approximate search is ready as soon as the index has loaded.
+  - **Changes since the save:** the worker reuses a saved node only if it holds exactly that vector's current value. New and changed vectors are linked in on load, and deleted or replaced ones are skipped. A saved graph that is too far behind is ignored, and the worker builds a fresh one in the background: that happens when more than a quarter of the vectors are new or changed, and likewise when the graph is damaged or was built with other settings.
+  - **Measured** on 100,000 clustered 384-dimension vectors, with 8 build threads. A restart without a saved graph loaded in 1.4 s and had its graph 3.6 s after starting. With one, approximate search was ready at 1.9 s, with no build and the same recall.
+  - **Storage:** a saved graph holds its vectors, so it's about the size of the index's vectors again: 155 MB in that test. `S3VAH_GRAPH_SAVE=off` turns saving off, and each worker then builds its own graph after a restart. Graphs aren't included in [backups](#backups): a restored index builds and saves a new one.
 - **Writes** go into the graph as they arrive: about 0.1 ms a vector on one thread, with bigger writes spread over the build threads. Bulk loading 100,000 vectors in batches of 5,000 took about 5 s, against 1.3 s for an exact index.
 - **Deletes** leave a gap in the graph that searches skip. Once more than a quarter of it is gaps, the index is compacted and the graph rebuilt in the background.
 - **Memory:** the graph adds about 400–500 bytes a vector (with the default `m` of 32). While a graph is being built, the index's vectors are held twice.
@@ -138,7 +143,7 @@ curl -sf -X DELETE localhost:8000/indexes/backup-demo
 - **Restores check first:** every file is verified against `backup.json` before anything is written. Segments go up before their manifest, so a running server never sees a half-restored index.
 - **Restores never overwrite** an existing index unless you pass `--replace`. Running servers then reload the replaced index on their next request, and compaction deletes its old segments later. A fresh server creates an empty `default` index on startup, so restoring `default` into it needs `--replace`.
 - **Choosing indexes:** `--index NAME` (repeatable) restores some of them: text API indexes by name, S3 Vectors ones as `BUCKET/INDEX`. `--dry-run` checks the backup and reports what would be restored.
-- **Not included:** indexes still in a layout older than manifests, because nothing has used them since an upgrade. The backup lists any it finds; any request to such an index migrates it, and then it can be backed up. Approximate indexes' graphs aren't stored, so they're rebuilt after a restore, as after any restart.
+- **Not included:** indexes still in a layout older than manifests, because nothing has used them since an upgrade. The backup lists any it finds; any request to such an index migrates it, and then it can be backed up. Approximate indexes' saved graphs aren't backed up: after a restore, the first worker to load the index builds one and saves it.
 - **In Docker,** back up to a mounted directory, for example `docker compose run --rm --user "$(id -u):$(id -g)" -v "$PWD/backups:/backups" api s3-vectors-cli backup /backups/today`. A path inside the container disappears with it, and `--user` lets the container's process write to your directory (it runs as UID 10001 otherwise).
 - **Compact first** (optional) for a smaller copy without overwritten or deleted documents.
 
@@ -173,6 +178,8 @@ scrape_configs:
 | `s3vah_index_cache_bytes`, `s3vah_index_cache_indexes`, `s3vah_index_cache_budget_bytes`, `s3vah_index_cache_evictions_total` | | Memory held by loaded indexes, against the [budget](#memory). |
 | `s3vah_compactions_total`, `s3vah_compaction_seconds` | `result` (`merged`, `skipped`, `failed`) | Segment merges. |
 | `s3vah_graph_builds_total`, `s3vah_graph_build_seconds` | `result` (`built`, `failed`) | HNSW graph builds for [approximate indexes](#approximate-search). |
+| `s3vah_graph_saves_total` | `result` (`saved`, `failed`) | Graphs saved to MinIO. |
+| `s3vah_graph_loads_total` | `result` (`used`, `missing`, `stale`, `damaged`, `unreadable`) | What became of the saved graph when an approximate index was loaded. Anything but `used` means a build. |
 | `s3vah_object_store_requests_total`, `s3vah_object_store_request_seconds` | `operation` (`get`, `put`, `head`, `delete`), `result` (`ok`, `not_found`, `conflict`, `error`) | Requests to MinIO, and how they ended. |
 | `s3vah_model_loads_total` | `model` | Embedding models loaded into memory. |
 | `s3vah_build_info` | `version` | Always 1; which release is running. |
@@ -203,8 +210,8 @@ The server logs to stderr, one line per event. `S3VAH_LOG_FORMAT=json` writes on
 | Level | Logged |
 |---|---|
 | `ERROR` | Unhandled errors, with the traceback and request id (answered with a 500); damaged index data. |
-| `WARNING` | Writes that gave up on concurrent writers (503); failed compactions, graph builds and cleanups (retried later); S3 Vectors 5xx errors. |
-| `INFO` | Server ready, with its settings; each request; indexes and embedding models loaded, with sizes and seconds; full compactions; HNSW graphs built. |
+| `WARNING` | Writes that gave up on concurrent writers (503); failed compactions, graph builds, graph saves and cleanups (retried later); unusable saved graphs; S3 Vectors 5xx errors. |
+| `INFO` | Server ready, with its settings; each request; indexes and embedding models loaded, with sizes and seconds; full compactions; HNSW graphs built, saved, and loaded instead of built. |
 | `DEBUG` | Health checks; write retries after conflicts; indexes dropped from memory; partial merges; empty indexes loaded. |
 
 `S3VAH_LOG_LEVEL` sets the level. The CLI logs `WARNING` and above to stderr, so its stdout stays the command's output.

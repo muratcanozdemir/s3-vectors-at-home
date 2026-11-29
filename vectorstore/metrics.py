@@ -96,6 +96,13 @@ compaction_duration = Histogram(
 )
 graph_builds = Counter("s3vah_graph_builds_total", "HNSW graph builds, by result (built or failed).", ["result"])
 graph_build_duration = Histogram("s3vah_graph_build_seconds", "Time to build an HNSW graph.", buckets=_BUCKETS)
+graph_saves = Counter("s3vah_graph_saves_total", "HNSW graphs saved to the object store, by result (saved or failed).",
+                      ["result"])
+graph_loads = Counter(
+    "s3vah_graph_loads_total",
+    "Full loads of approximate indexes by what became of the saved graph: used (no build), missing, stale "
+    "(too much changed since), damaged or unreadable (each of those builds one).", ["result"],
+)
 
 # -- memory ----------------------------------------------------------------------
 

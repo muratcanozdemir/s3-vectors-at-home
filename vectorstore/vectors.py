@@ -17,8 +17,10 @@ when a background graph build finishes.
 """
 
 import itertools
+import json
 import logging
 import os
+import struct
 import threading
 import time
 
@@ -57,6 +59,15 @@ FLAT_GATHER_FRACTION = 0.03
 # Writes of at least this many vectors to an index with a graph are linked
 # into it with the build threads.
 PARALLEL_ADD = 256
+# Saved graphs (see encode_graph): a graph is saved when it's built, and
+# again once the vectors linked in since pass this fraction of it. A saved
+# graph is used on load only if at most this fraction of the index's vectors
+# would have to be linked in (new or changed since it was saved); otherwise
+# building afresh in the background is better than linking them under the
+# lock.
+RESAVE_FRACTION = 0.25
+REUSE_MAX_NEW_FRACTION = 0.25
+GRAPH_MAGIC = b"S3VAH-HNSW\x01"
 
 
 def search_config(mode: str | None = None, **params) -> dict:
@@ -95,6 +106,54 @@ def build_threads_from_env() -> int:
     if value < 1:
         raise ValueError("S3VAH_GRAPH_BUILD_THREADS must be at least 1")
     return value
+
+
+def encode_graph(graph, labels: np.ndarray, alive: np.ndarray, incarnation: str, m: int, ef_construction: int):
+    """A saved graph as buffers to write in order: GRAPH_MAGIC, an 8-byte
+    header length, a JSON header, every node's label (int64) and whether
+    it was live (uint8), then FAISS's serialisation of the graph (with its
+    vectors). `incarnation` ties it to one life of the index."""
+    nodes = graph.ntotal
+    if len(labels) != nodes or len(alive) != nodes:
+        raise ValueError("labels and alive must have one entry per graph node")
+    header = json.dumps({"format": 1, "dim": graph.d, "m": m, "ef_construction": ef_construction,
+                         "nodes": nodes, "incarnation": incarnation}).encode()
+    return [GRAPH_MAGIC, struct.pack(">Q", len(header)), header, np.ascontiguousarray(labels, dtype="<i8").data,
+            np.ascontiguousarray(alive, dtype=np.uint8).data, faiss.serialize_index(graph).data]
+
+
+def decode_graph(blob, dim: int, m: int, ef_construction: int, incarnation: str):
+    """(graph, labels, alive) from encode_graph's bytes. Raises ValueError if
+    they're damaged or don't belong to this index (another incarnation,
+    dimension, M or efConstruction)."""
+    view = memoryview(blob)
+    try:
+        if bytes(view[: len(GRAPH_MAGIC)]) != GRAPH_MAGIC:
+            raise ValueError("not a saved graph")
+        at = len(GRAPH_MAGIC)
+        (size,) = struct.unpack(">Q", view[at: at + 8])
+        at += 8
+        header = json.loads(bytes(view[at: at + size]))
+        at += size
+        expected = {"format": 1, "dim": dim, "m": m, "ef_construction": ef_construction, "incarnation": incarnation}
+        wrong = {k: header.get(k) for k, v in expected.items() if header.get(k) != v}
+        if wrong:
+            raise ValueError(f"saved graph doesn't fit this index: {wrong}")
+        nodes = header["nodes"]
+        labels = np.frombuffer(view[at: at + 8 * nodes], dtype="<i8").astype(np.int64)
+        at += 8 * nodes
+        alive = np.frombuffer(view[at: at + nodes], dtype=np.uint8).astype(bool)
+        at += nodes
+        if len(labels) != nodes or len(alive) != nodes:
+            raise ValueError("saved graph is damaged: it's shorter than its header says")
+        # Already the concrete type. (Not downcast_index: the proxy it'd
+        # replace owns the index, and would free it when collected.)
+        graph = faiss.deserialize_index(np.frombuffer(view[at:], dtype=np.uint8))
+    except (struct.error, json.JSONDecodeError, KeyError, TypeError, RuntimeError) as e:
+        raise ValueError(f"saved graph is damaged: {e}") from None
+    if not isinstance(graph, faiss.IndexHNSWFlat) or graph.ntotal != nodes or graph.d != dim:
+        raise ValueError("saved graph is damaged: its index doesn't match its header")
+    return graph, labels, alive
 
 
 def _hits(distances: np.ndarray, labels: np.ndarray) -> tuple[list[float], list[int]]:
@@ -204,6 +263,10 @@ class HnswVectors:
         self._building = False
         self._closed = not build  # a closed index never builds or installs a graph
         self.graph_builds = 0
+        # Called (holding the lock) when the graph should be saved: once
+        # built, and after enough growth (RESAVE_FRACTION). Set by the store.
+        self.saver = None
+        self._saved_rows = 0
 
     # Graph links (~2M int32 at level 0, more on upper levels) plus row bookkeeping.
     @property
@@ -249,6 +312,10 @@ class HnswVectors:
                 self._alive[old] = False
                 self._dead += 1
             self._row_of[label] = row
+        if self._graph is not None and self._rows - self._saved_rows > max(
+            MIN_GRAPH_VECTORS, RESAVE_FRACTION * self._saved_rows
+        ):
+            self._request_save()
         self._maybe_build()
 
     def get(self, labels: np.ndarray) -> np.ndarray:
@@ -347,6 +414,67 @@ class HnswVectors:
         self._graph = graph
         self._flat = faiss.downcast_index(graph.storage)
         self.graph_builds += 1
+        self._request_save()
+
+    def _request_save(self) -> None:
+        self._saved_rows = self._rows
+        if self.saver is not None and not self._closed:
+            self.saver()
+
+    def snapshot(self, incarnation: str) -> list:
+        """The graph and its rows as buffers to write one after another (see
+        encode_graph), or None if there's no graph. Caller holds the lock."""
+        if self._graph is None:
+            return None
+        return encode_graph(self._graph, self._labels[: self._rows], self._alive[: self._rows], incarnation,
+                            self.m, self.ef_construction)
+
+    def load_graph(self, blob: bytes, incarnation: str, vectors: np.ndarray, labels: np.ndarray) -> dict | None:
+        """Start from a saved graph instead of building one: on an empty
+        index, instead of `add(vectors, labels)`.
+
+        A saved node is reused for a label only if it was live when saved
+        and holds exactly the label's current vector, bit for bit; every
+        other current vector (new, or changed since) is linked in, and the
+        nodes nobody reuses are dead. So a saved graph can't make a search
+        see a vector that isn't current, however old it is. Returns
+        {"reused", "linked", "dead"}, or None (nothing changed) if the blob
+        doesn't fit this index or too much has changed since (see
+        REUSE_MAX_NEW_FRACTION): then call `add` as usual.
+        """
+        if self._rows or self._closed:
+            return None
+        graph, saved_labels, saved_alive = decode_graph(blob, self.dim, self.m, self.ef_construction, incarnation)
+        storage = faiss.rev_swig_ptr(faiss.downcast_index(graph.storage).get_xb(), graph.ntotal * self.dim)
+        storage = storage.reshape(graph.ntotal, self.dim)
+        live_rows = np.flatnonzero(saved_alive)
+        node_of = dict(zip(saved_labels[live_rows].tolist(), live_rows.tolist()))
+        nodes = np.fromiter(map(node_of.get, labels.tolist(), itertools.repeat(-1)), np.int64, len(labels))
+        same = nodes >= 0
+        idx = np.flatnonzero(same)
+        for lo in range(0, len(idx), 65536):  # compare in slices: no full-size copy
+            part = idx[lo: lo + 65536]
+            same[part] = (storage[nodes[part]] == vectors[part]).all(axis=1)
+        new = np.flatnonzero(~same)
+        if len(new) > REUSE_MAX_NEW_FRACTION * len(labels):
+            return None
+        rows = graph.ntotal
+        self._labels = saved_labels.copy()
+        self._alive = np.zeros(rows, dtype=bool)
+        reused = nodes[same]
+        self._alive[reused] = True
+        self._row_of = dict(zip(labels[same].tolist(), reused.tolist()))
+        self._graph = graph
+        self._flat = faiss.downcast_index(graph.storage)
+        self._graph.hnsw.efSearch = self.ef_search
+        self._rows = rows
+        self._dead = rows - len(reused)
+        self._saved_rows = rows
+        if len(new):
+            self.add(np.ascontiguousarray(vectors[new]), labels[new])  # links them; may ask for a save
+        if self._dead > max(MIN_GRAPH_VECTORS, MAX_DEAD_FRACTION * self._rows):
+            self._compact()  # mostly dead: start over from the live rows
+        return {"reused": len(reused), "linked": len(new), "dead": self._dead}
 
     def search(self, q: np.ndarray, k: int, allowed=None, exact: bool = False):
         """(squared L2 distances, labels), closest first, of up to k vectors
