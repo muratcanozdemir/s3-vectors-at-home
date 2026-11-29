@@ -151,7 +151,7 @@ The S3 Vectors limits are in [S3 Vectors API](s3-vectors.md#limits).
 
 ## Backups
 
-`s3-vectors-cli backup DIR` copies every index, text API and S3 Vectors alike, into a new local directory. `s3-vectors-cli restore DIR` puts them back. Neither needs the server to be stopped.
+`s3-vectors-cli backup DIR` copies every index, text API and S3 Vectors alike, into a new local directory, or into a bucket (see [Backups in a bucket](#backups-in-a-bucket)). `s3-vectors-cli restore DIR` puts them back. Neither needs the server to be stopped.
 
 ```bash
 dir=$(mktemp -d)/vectors-backup
@@ -195,6 +195,31 @@ curl -sf -X DELETE localhost:8000/indexes/nightly
 - **In Docker,** back up to a mounted directory, for example `docker compose run --rm --user "$(id -u):$(id -g)" -v "$PWD/backups:/backups" api s3-vectors-cli backup /backups/today`. A path inside the container disappears with it, and `--user` lets the container's process write to your directory (it runs as UID 10001 otherwise).
 - **Aliases** are backed up too. A restore puts back the aliases of the indexes it restores, keeping any alias the bucket already has under that name unless `--replace` is given.
 - **Compact first** (optional) for a smaller copy without overwritten or deleted documents.
+
+### Backups in a bucket
+
+Give `backup` and `restore` an `s3://BUCKET/PREFIX` instead of a directory, and the backup goes to that bucket: the same files, each an object under the prefix. No local disk is needed, however big the indexes are.
+
+```bash
+to=s3://vectors-backups/demo-$(date +%s%N)
+curl -sf -X POST localhost:8000/indexes -H 'content-type: application/json' -d '{"name": "offsite"}'
+curl -sf -X POST localhost:8000/indexes/offsite/upload -H 'content-type: application/json' \
+  -d '{"doc_id": "a", "text": "kept in a bucket"}'
+s3-vectors-cli backup "$to/mon"
+curl -sf -X POST localhost:8000/indexes/offsite/upload -H 'content-type: application/json' \
+  -d '{"doc_id": "b", "text": "and another"}'
+s3-vectors-cli backup "$to/tue" --base "$to/mon" | grep -q "took"
+curl -sf -X DELETE localhost:8000/indexes/offsite
+s3-vectors-cli restore "$to/tue" --index offsite
+curl -sf localhost:8000/indexes/offsite/status | jq -e '.document_count == 2'
+curl -sf -X DELETE localhost:8000/indexes/offsite
+```
+
+- **Where:** by default, the same object store, in another bucket, which `backup` creates if it doesn't exist. It refuses the bucket being backed up. For an off-site copy, set `S3VAH_BACKUP_ENDPOINT`, `S3VAH_BACKUP_ACCESS_KEY` and `S3VAH_BACKUP_SECRET_KEY` (and `S3VAH_BACKUP_SECURE=true` for HTTPS; see [Configuration](configuration.md#object-store)) to send backups to another store. Restores from `s3://` read from it too.
+- **A new prefix each time:** like a directory, the prefix must be empty.
+- **Incremental:** `--base` must also be an `s3://` backup on the same store. Its segments are copied inside the object store, so they don't pass through the machine running the CLI.
+- **Memory and checks:** objects stream through, 16 MB at a time. Objects up to 16 MB go up in one piece, so a restore checks them by size and ETag without reading them. Bigger ones are read and hashed before anything is restored, as from a directory.
+- **Keep them:** to expire old backups, give the bucket a lifecycle rule, or delete a prefix with `mc rm --recursive`. Each backup stands alone, as on disk.
 
 A bucket copy, for example with `mc mirror`, also works if writes are paused, or if it copies manifests last: a manifest copied before its newest segments points at objects the copy doesn't have.
 

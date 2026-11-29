@@ -26,7 +26,7 @@ uv run pytest
 | `tests/test_rerank.py`, `tests/test_aliases_reindex.py` | re-ranking (with a fake reranker), aliases and reindexing |
 | `tests/test_search_quality.py` | search by example, grouping, diversifying; the `eval` command |
 | `tests/test_qol.py`, `tests/test_api_additions.py` | facets, paging, expiry, index modes; metadata updates, batch search, per-index models, tags |
-| `tests/test_backup.py` | backups and restores, incremental ones included |
+| `tests/test_backup.py` | backups and restores, incremental ones and ones in a bucket included |
 | `tests/test_api.py`, `tests/test_cli.py`, `tests/test_observability.py` | the HTTP API, the CLI, metrics and logs |
 | `tests/test_s3vectors_api.py` | boto3 against an in-process server |
 | `tests/test_docs_consistency.py` | the docs against the code: every setting, metric, CLI command and flag |

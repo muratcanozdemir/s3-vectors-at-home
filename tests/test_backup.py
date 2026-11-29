@@ -1,4 +1,4 @@
-"""Backups to a directory and restores (vectorstore.backup), on the fake object store."""
+"""Backups to a directory or a bucket, and restores (vectorstore.backup), on the fake object store."""
 
 import hashlib
 import json
@@ -321,7 +321,7 @@ def test_a_bad_base_is_refused_before_anything_is_written(tmp_path):
     with pytest.raises(bk.BackupError, match="not a backup"):
         bk.backup(client, BUCKET, tmp_path / "new", base=tmp_path, **QUIET)
     bk.backup(client, BUCKET, tmp_path / "one", **QUIET)
-    with pytest.raises(bk.BackupError, match="isn't empty"):
+    with pytest.raises(bk.BackupError, match="not the base backup.s"):
         bk.backup(client, BUCKET, tmp_path / "one", base=tmp_path / "one", **QUIET)
 
 
@@ -378,3 +378,132 @@ def test_the_cli_takes_a_base_and_graphs(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "Downloaded 0 bytes; took" in out
     assert json.loads((tmp_path / "b" / "backup.json").read_text())["graphs"] is True
+
+
+# -- backups in a bucket (s3://) --------------------------------------------------------------
+
+
+def _segments(catalog):
+    return [k for k in catalog["files"] if k.endswith(".seg")]
+
+
+def test_a_backup_in_a_bucket_round_trips(tmp_path):
+    source = FakeMinioClient()
+    _fill(source)
+    catalog = bk.backup(source, BUCKET, "s3://backups/nightly/1", **QUIET)
+    keys = set(source.objects["backups"])  # made, as it didn't exist
+    assert keys == {f"nightly/1/{k}" for k in catalog["files"]} | {f"nightly/1/{bk.CATALOG}"}
+    target = FakeMinioClient()
+    target.make_bucket("backups")
+    target.objects["backups"] = dict(source.objects["backups"])  # the backup bucket, elsewhere
+    assert sorted(bk.restore(target, BUCKET, "s3://backups/nightly/1/", **QUIET)) == [
+        "ann", "default", "media/movies", "papers"]
+    assert _snapshot(target) == _snapshot(source)
+
+
+def test_an_incremental_backup_in_a_bucket_copies_inside_the_store(tmp_path):
+    source = FakeMinioClient()
+    _fill(source)
+    first = bk.backup(source, BUCKET, "s3://backups/a", **QUIET)
+    _text_store(source).add_document("new", "a new doc")
+    gets = dict(source.get_counts)
+    second = bk.backup(source, BUCKET, "s3://backups/b", base="s3://backups/a", **QUIET)
+    new = set(_segments(second)) - set(_segments(first))
+    assert len(new) == 1 and second["bytes_downloaded"] == second["files"][new.pop()]["bytes"]
+    copied = {src_key for _, src_key, _, _ in source.copies}
+    assert copied == {f"a/{k}" for k in _segments(first) if k in second["files"]}
+    assert all(source.get_counts.get(k, 0) == gets.get(k, 0) for k in _segments(first))  # none downloaded again
+    assert second["base"] == "s3://backups/a" and second["bytes_linked"] > 0
+    target = FakeMinioClient()
+    target.make_bucket("backups")
+    target.objects["backups"] = {k: v for k, v in source.objects["backups"].items() if k.startswith("b/")}
+    bk.restore(target, BUCKET, "s3://backups/b", **QUIET)  # stands alone: a/ isn't there
+    assert _snapshot(target) == _snapshot(source)
+
+
+def test_a_bucket_backup_refuses_a_used_prefix_its_own_bucket_and_a_mixed_base(tmp_path):
+    source = FakeMinioClient()
+    _fill(source)
+    bk.backup(source, BUCKET, "s3://backups/a", **QUIET)
+    with pytest.raises(bk.BackupError, match="s3://backups/a isn't empty: back up to a new prefix"):
+        bk.backup(source, BUCKET, "s3://backups/a", **QUIET)
+    with pytest.raises(bk.BackupError, match="isn't empty"):
+        bk.backup(source, BUCKET, "s3://backups", **QUIET)  # the whole bucket
+    with pytest.raises(bk.BackupError, match="another bucket than 'vectors'"):
+        bk.backup(source, BUCKET, f"s3://{BUCKET}/backups", **QUIET)
+    with pytest.raises(bk.BackupError, match="must both be directories, or both s3://"):
+        bk.backup(source, BUCKET, "s3://backups/b", base=tmp_path, **QUIET)
+    with pytest.raises(bk.BackupError, match="name a bucket"):
+        bk.backup(source, BUCKET, "s3:///x", **QUIET)
+    with pytest.raises(bk.BackupError, match="has no backup.json"):
+        bk.restore(source, BUCKET, "s3://backups/none", **QUIET)
+    assert "b/backup.json" not in source.objects["backups"]
+
+
+def test_a_damaged_bucket_backup_is_refused_before_anything_is_written(monkeypatch):
+    source = FakeMinioClient()
+    _fill(source)
+    catalog = bk.backup(source, BUCKET, "s3://backups/a", **QUIET)
+    [seg, *_] = _segments(catalog)
+    held = source.objects["backups"]
+    target = FakeMinioClient()
+    target.make_bucket("backups")
+    target.objects["backups"] = dict(held)
+    target.objects["backups"][f"a/{seg}"] = held[f"a/{seg}"][:-1] + b"?"  # same size, other bytes
+    with pytest.raises(bk.BackupError, match="is damaged"):
+        bk.restore(target, BUCKET, "s3://backups/a", **QUIET)
+    del target.objects["backups"][f"a/{seg}"]
+    with pytest.raises(bk.BackupError, match="is missing"):
+        bk.restore(target, BUCKET, "s3://backups/a", **QUIET)
+    assert BUCKET not in target.objects or not any(k.startswith("indexes/") for k in target.objects[BUCKET])
+
+
+def test_big_objects_go_in_parts_and_are_checked_by_reading_them(monkeypatch):
+    monkeypatch.setattr(bk, "PART_BYTES", 64)  # every segment more than one part
+    source = FakeMinioClient()
+    _fill(source)
+    catalog = bk.backup(source, BUCKET, "s3://backups/a", **QUIET)
+    big = [k for k in _segments(catalog) if catalog["files"][k]["bytes"] > 64]
+    assert big and all(("backups", f"a/{k}") in source.multipart for k in big)
+    reads = dict(source.get_counts)
+    bk.restore(source, BUCKET, "s3://backups/a", only=["papers"], replace=True, **QUIET)  # verifies, then reads
+    assert all(source.get_counts[f"a/{k}"] - reads.get(f"a/{k}", 0) == 2 for k in big
+               if k.startswith("segments/papers/"))
+
+
+def test_backups_can_go_to_another_object_store(monkeypatch):
+    source, offsite = FakeMinioClient(), FakeMinioClient()
+    _fill(source)
+    made = []
+
+    def minio(endpoint, access_key, secret_key, secure):
+        made.append((endpoint, access_key, secret_key, secure))
+        return offsite
+
+    monkeypatch.setattr(bk, "Minio", minio)
+    monkeypatch.setenv("S3VAH_BACKUP_ENDPOINT", "offsite:9000")
+    monkeypatch.setenv("S3VAH_BACKUP_ACCESS_KEY", "k")
+    with pytest.raises(bk.BackupError, match="set S3VAH_BACKUP_SECRET_KEY too"):
+        bk.backup(source, BUCKET, "s3://vectors/x", **QUIET)
+    monkeypatch.setenv("S3VAH_BACKUP_SECRET_KEY", "s")
+    monkeypatch.setenv("S3VAH_BACKUP_SECURE", "true")
+    bk.backup(source, BUCKET, "s3://vectors/x", **QUIET)  # the same bucket name is fine on another store
+    assert made[-1] == ("offsite:9000", "k", "s", True)
+    assert "x/backup.json" in offsite.objects["vectors"] and not source.copies
+    fresh = FakeMinioClient()
+    bk.restore(fresh, BUCKET, "s3://vectors/x", **QUIET)
+    assert _snapshot(fresh) == _snapshot(source)
+
+
+def test_the_cli_backs_up_to_and_restores_from_a_bucket(monkeypatch, capsys):
+    from s3_vectors_at_home import cli
+
+    client = FakeMinioClient()
+    _fill(client)
+    monkeypatch.setattr(cli, "client_from_env", lambda: client)
+    monkeypatch.setattr("sys.argv", ["s3-vectors-cli", "backup", "s3://backups/one"])
+    cli.main()
+    monkeypatch.setattr("sys.argv", ["s3-vectors-cli", "restore", "s3://backups/one", "--dry-run", "--replace"])
+    cli.main()
+    out = capsys.readouterr().out
+    assert "to s3://backups/one" in out and "Would restore 4 index(es)" in out

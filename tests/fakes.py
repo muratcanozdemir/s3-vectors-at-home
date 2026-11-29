@@ -16,7 +16,7 @@ import numpy as np
 from minio.error import S3Error
 
 _Object = namedtuple("Object", ["object_name", "last_modified", "is_dir"])
-_Stat = namedtuple("Stat", ["object_name", "etag"])
+_Stat = namedtuple("Stat", ["object_name", "etag", "size"])
 _WriteResult = namedtuple("WriteResult", ["object_name", "etag"])
 
 
@@ -77,6 +77,8 @@ class FakeMinioClient:
         self.mtimes: dict[str, dict[str, datetime]] = defaultdict(dict)
         self.get_counts: dict[str, int] = {}
         self.enforce_conditions = enforce_conditions
+        self.multipart: set[tuple[str, str]] = set()  # objects put in several parts
+        self.copies: list[tuple] = []  # copy_object calls: (from bucket, key, to bucket, key)
         self._write_lock = threading.Lock()
 
     def bucket_exists(self, bucket):
@@ -86,13 +88,39 @@ class FakeMinioClient:
         self.buckets.add(bucket)
         self.objects.setdefault(bucket, {})
 
-    def put_object(self, bucket, key, data, length):
-        payload = data.read()
+    def put_object(self, bucket, key, data, length, part_size=0):
+        # length -1: streamed, in parts of part_size (read like the real
+        # client: part_size + 1 at a time); more than one part makes a
+        # multipart object, whose ETag isn't its MD5.
+        if length == -1:
+            parts = []
+            while chunk := data.read(part_size):
+                parts.append(chunk)
+            payload = b"".join(parts)
+            self.multipart.update({(bucket, key)} if len(parts) > 1 else set())
+        else:
+            payload = data.read()
+        with self._write_lock:
+            self._store(bucket, key, payload)
+        return _WriteResult(key, self._etag_of(bucket, key))
+
+    def copy_object(self, bucket, key, source):
+        try:
+            payload = self.objects[source.bucket_name][source.object_name]
+        except KeyError:
+            raise _not_found(source.bucket_name, source.object_name)
+        self.copies.append((source.bucket_name, source.object_name, bucket, key))
         with self._write_lock:
             self._store(bucket, key, payload)
         return _WriteResult(key, _etag(payload))
 
+    def _etag_of(self, bucket, key):
+        data = self.objects[bucket][key]
+        return f"{_etag(data)}-2" if (bucket, key) in self.multipart else _etag(data)
+
     def _store(self, bucket, key, payload):
+        if bucket not in self.objects:
+            raise _s3_error("NoSuchBucket", bucket, key)
         self.objects[bucket][key] = payload
         self.mtimes[bucket][key] = datetime.now(UTC)
 
@@ -121,7 +149,7 @@ class FakeMinioClient:
 
     def stat_object(self, bucket, key):
         try:
-            return _Stat(key, _etag(self.objects[bucket][key]))
+            return _Stat(key, self._etag_of(bucket, key), len(self.objects[bucket][key]))
         except KeyError:
             raise _not_found(bucket, key)
 

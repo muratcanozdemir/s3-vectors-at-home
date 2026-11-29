@@ -376,15 +376,15 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("alias")
     a.set_defaults(func=cmd_aliases_delete)
 
-    bk = subp.add_parser("backup", help="Back up every index (text API and S3 Vectors) to a new local directory")
-    bk.add_argument("dir", help="directory to create (or an empty one)")
+    bk = subp.add_parser("backup", help="Back up every index (text API and S3 Vectors) to a new local directory, or a bucket")
+    bk.add_argument("dir", help="directory to create (or an empty one), or s3://BUCKET/PREFIX (an empty prefix)")
     bk.add_argument("--base", metavar="DIR",
-                    help="an earlier backup: take the segments it has from it (hard-linked), download only the rest")
+                    help="an earlier backup (of the same kind): take the segments it has from it, copy only the rest")
     bk.add_argument("--graphs", action="store_true",
                     help="also copy approximate indexes' saved graphs, so restored indexes needn't build them")
     bk.set_defaults(func=cmd_backup)
     rs = subp.add_parser("restore", help="Restore indexes from a backup directory")
-    rs.add_argument("dir", help="a directory made by 'backup'")
+    rs.add_argument("dir", help="a directory or s3://BUCKET/PREFIX made by 'backup'")
     rs.add_argument("--index", action="append", metavar="NAME",
                     help="restore only this index (repeatable); S3 Vectors indexes are BUCKET/INDEX")
     rs.add_argument("--replace", action="store_true", help="overwrite indexes that exist already")
