@@ -28,6 +28,7 @@ uv run pytest
 | `tests/test_backup.py` | backups and restores, incremental ones included |
 | `tests/test_api.py`, `tests/test_cli.py`, `tests/test_observability.py` | the HTTP API, the CLI, metrics and logs |
 | `tests/test_s3vectors_api.py` | boto3 against an in-process server |
+| `tests/test_docs_consistency.py` | the docs against the code: every setting, metric, CLI command and flag |
 
 **Tests with the real models,** which download the pinned files from Hugging Face on first run: `tests/test_embedding.py` (every embedding model) and `test_the_reranker_matches_sentence_transformers` in `tests/test_rerank.py`.
 
@@ -82,6 +83,18 @@ Releases are automated with [release-please](https://github.com/googleapis/relea
 3. **Merging the release PR ships it.** CI tags `v<version>` and creates the GitHub release. It then publishes the wheel to PyPI with Trusted Publishing, and pushes the image to `ghcr.io` as `<version>`, `<major.minor>` and `latest`, after the tests and the image smoke test pass.
 
 Don't edit the version by hand: CI fails if the three files disagree.
+
+### Before merging a release PR
+
+release-please opens the release PR with GitHub's own token, so CI doesn't run on it. Check it by hand, at the release PR's head:
+
+1. **The changelog:** every change once, under the right heading. Remove the lines that merge commits repeat (see step 1 above) from `CHANGELOG.md` and the PR description.
+2. **The docs against the code.** `tests/test_docs_consistency.py` already checks, on every PR, that every setting, metric, CLI command and flag is documented and that the docs mention none that don't exist. Read the rest for each change in the changelog:
+    - limits, defaults, error tables and the storage layout, against the code;
+    - sample outputs (the JSON and CLI output shown after examples), against what the server and CLI print now;
+    - image tags and versions in the README, Getting started and Operations, against the new version;
+    - Upgrading in Operations, if stored data changed: what older versions can't read, and how to roll back.
+3. **Everything, locally:** the whole test suite, including the real-model tests; `mkdocs build --strict`; the wheel installed in a clean virtualenv; the image built with `--no-cache` and `S3VAH_EXTRA_MODELS=ms-marco-MiniLM-L6-v2`; and every doc example run against that image.
 
 **Changing a PR's changelog entries.** Add a commit override at the end of the PR description, one Conventional Commit per line. It also fixes a PR that's already merged: edit its description, and the next release PR picks it up.
 
