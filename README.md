@@ -44,7 +44,7 @@ s3v.query_vectors(vectorBucketName="media", indexName="movies", topK=3,
                   returnDistance=True)
 ```
 
-Also available: `pip install s3-vectors-at-home`, which installs the server and the `s3-vectors-cli` command, and the image `ghcr.io/muratcanozdemir/s3-vectors-at-home:0.3`.
+Also available: `pip install s3-vectors-at-home`, which installs the server and the `s3-vectors-cli` command, and the image `ghcr.io/muratcanozdemir/s3-vectors-at-home:0.4`.
 
 ## Documentation
 
