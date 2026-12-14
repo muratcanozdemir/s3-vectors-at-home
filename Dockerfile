@@ -7,7 +7,7 @@
 # runtime (HF_HUB_OFFLINE=1). ONNX Runtime's telemetry is off
 # (ORT_DISABLE_TELEMETRY=1): it also printed a warning at every start.
 
-FROM ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af AS uv
+FROM ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 AS uv
 
 FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b AS build
 COPY --from=uv /uv /usr/local/bin/uv
